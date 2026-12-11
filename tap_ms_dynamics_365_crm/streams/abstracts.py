@@ -1,5 +1,8 @@
+import copy
+import re
+import uuid
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Iterator
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 import requests
 from singer import (
     Transformer,
@@ -9,6 +12,7 @@ from singer import (
     write_bookmark,
     write_record,
     write_schema,
+    write_state,
     metadata
 )
 from tap_ms_dynamics_365_crm.client import Client, MAX_PAGESIZE
@@ -19,10 +23,41 @@ from tap_ms_dynamics_365_crm.exceptions import (
     MSDynamics365CrmUnauthorizedError,
     MSDynamics365CrmBackoffError,
     MSDynamics365CrmForbiddenError,
-    MSDynamics365CrmBadRequestError
+    MSDynamics365CrmBadRequestError,
+    MSDynamics365CrmMethodNotAllowedError,
+    MSDynamics365CrmUnprocessableEntityError
 )
 
 LOGGER = get_logger()
+
+# State fields a FULL_TABLE stream keeps in `bookmarks[<stream>]` while a load
+# is in progress. `resume_after` is the primary key of the last record of the
+# last completed page; `resume_order` identifies the order that position
+# refers to, so a position is never reused against a different ordering.
+RESUME_AFTER_KEY = 'resume_after'
+RESUME_ORDER_KEY = 'resume_order'
+
+# Dataverse primary keys are GUIDs. Anything read from state or from a record
+# is matched against this before it is used in a `$filter` expression, so a
+# tampered state file can never inject into the query.
+GUID_PATTERN = re.compile(
+    r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+)
+
+# Dataverse is backed by SQL Server, which does NOT order `uniqueidentifier`
+# values by their string form. It compares the bytes of the (little-endian)
+# binary GUID in this order, and both `$orderby` and `$filter ... gt` follow
+# it (verified against a live org).
+SQL_GUID_BYTE_ORDER = (10, 11, 12, 13, 14, 15, 8, 9, 6, 7, 4, 5, 0, 1, 2, 3)
+
+# Errors that mean "the server rejected the ordered/filtered query itself".
+# Hitting one on the first request of a checkpointed load falls back to the
+# unordered full load the tap always did.
+QUERY_REJECTED_ERRORS = (
+    MSDynamics365CrmBadRequestError,
+    MSDynamics365CrmMethodNotAllowedError,
+    MSDynamics365CrmUnprocessableEntityError,
+)
 
 # Requesting annotations surfaces the Dataverse-computed properties
 # (formatted display values, and for lookups the referenced entity's
@@ -90,6 +125,7 @@ class BaseStream(ABC):
         self.schema = {}
         self.headers = {'Accept': 'application/json'}
         self.bookmark_value = None
+        self.has_next_page = False
 
         self.max_pagesize = self.client.max_pagesize if self.client else MAX_PAGESIZE
         configured_page_size = None
@@ -181,8 +217,13 @@ class BaseStream(ABC):
                 )
                 self.update_header(Prefer=self.build_prefer_header())
 
-    def get_records(self) -> Iterator:
-        """Interacts with api client interaction and pagination."""
+    def get_pages(self) -> Iterator[List[Dict]]:
+        """Interacts with api client interaction and pagination, yielding the
+        raw records of one response page at a time.
+
+        `has_next_page` is set before each page is yielded so a caller that
+        has finished processing a page knows whether more pages follow.
+        """
         next_page = True
         endpoint = self.url_endpoint
         # Page-size halving is only safe for the initial request; once an
@@ -219,12 +260,23 @@ class BaseStream(ABC):
             else:
                 next_page = False
 
-            # Normalizing keys here (once, for every stream type) keeps raw
-            # API record keys in lockstep with the normalized schema property
-            # names streams.py:build_schema()/build_annotation_properties()
-            # generate.
-            for record in response.get(self.data_key, []):
-                yield {normalize_field_name(key): value for key, value in record.items()}
+            self.has_next_page = next_page
+            yield response.get(self.data_key, [])
+
+    def get_records(self) -> Iterator:
+        """Yields every record of every page, with normalized keys."""
+        for page in self.get_pages():
+            for record in page:
+                yield self.normalize_record(record)
+
+    @staticmethod
+    def normalize_record(record: Dict) -> Dict:
+        """Normalizing keys here (once, for every stream type) keeps raw
+        API record keys in lockstep with the normalized schema property
+        names streams.py:build_schema()/build_annotation_properties()
+        generate.
+        """
+        return {normalize_field_name(key): value for key, value in record.items()}
 
     def write_schema(self) -> None:
         """
@@ -492,8 +544,68 @@ class IncrementalStream(BaseStream):
             return counter.value
 
 
+def sql_guid_sort_key(value: str) -> Tuple[int, ...]:
+    """Returns a key that sorts GUID strings the way SQL Server (and so
+    Dataverse's `$orderby` / `$filter ... gt`) orders `uniqueidentifier`s.
+    Plain string comparison gives a different order and must not be used.
+    """
+    raw = uuid.UUID(value).bytes_le
+    return tuple(raw[index] for index in SQL_GUID_BYTE_ORDER)
+
+
+class _OrderViolation(Exception):
+    """A record broke the ordering a checkpoint relies on."""
+
+
+class _RestartAsPlainLoad(Exception):
+    """The checkpointed read can't be trusted; redo it as a plain full load."""
+
+
+class _CheckpointRun:
+    """Per-load bookkeeping for a checkpointed FULL_TABLE sync.
+
+    `snapshot` is a copy of the state taken when the stream started. Every
+    STATE message this class's owner emits is built from it (never from the
+    live state, which other streams may have advanced), with only this
+    stream's resume fields changed.
+    """
+
+    def __init__(self, snapshot: Dict, resume_after: Optional[str], had_saved: bool) -> None:
+        self.snapshot = snapshot
+        self.resume_after = resume_after
+        # Any resume fields were present in state when the stream started
+        # (even invalid ones), so they must be cleared when the load ends.
+        self.had_saved = had_saved
+        self.enabled = True
+        self.written = False
+        self.last_key = resume_after
+        self.last_sort_key = sql_guid_sort_key(resume_after) if resume_after else None
+
+    def observe(self, key_value: Any) -> None:
+        """Verifies a record key continues the strictly increasing order.
+
+        Raises _OrderViolation for a missing / non-GUID key, an out of order
+        key, or a repeated key.
+        """
+        if not isinstance(key_value, str) or not GUID_PATTERN.match(key_value):
+            raise _OrderViolation("a record key is missing or is not a GUID")
+        sort_key = sql_guid_sort_key(key_value)
+        if self.last_sort_key is not None and sort_key <= self.last_sort_key:
+            raise _OrderViolation("records are not returned in strictly increasing key order")
+        self.last_sort_key = sort_key
+        self.last_key = key_value
+
+
 class FullTableStream(BaseStream):
-    """Base Class for Incremental Stream."""
+    """Base Class for Full Table Stream.
+
+    A selected, root stream with a single primary key and no children can
+    checkpoint its progress: the entity is read ordered by the primary key and
+    after every completed page the key of the page's last record is saved to
+    state. An interrupted load resumes with `$filter=<pk> gt <saved key>`
+    instead of starting over. The checkpoint is removed once the load
+    completes. Any other stream behaves exactly as a plain full load.
+    """
     replication_method = "FULL_TABLE"
     replication_keys = []
 
@@ -507,19 +619,256 @@ class FullTableStream(BaseStream):
         self.url_endpoint = self.get_url_endpoint(parent_obj)
         self.update_header(Prefer=self.build_prefer_header())
 
-        with metrics.record_counter(self.tap_stream_id) as counter:
-            for record in self.get_records():
-                transformed_record = transformer.transform(
-                    record, self.schema, self.metadata
-                )
-                if self.is_selected():
-                    write_record(self.tap_stream_id, transformed_record)
-                    counter.increment()
+        # Only a selected root load owns (and so may clear) a checkpoint.
+        owns_checkpoint = self.is_selected() and not self.parent
+        had_saved = owns_checkpoint and self._has_resume_fields(state)
 
-                for child in self.child_to_sync:
-                    child.sync(state=state, transformer=transformer, parent_obj=record)
+        with metrics.record_counter(self.tap_stream_id) as counter:
+            if owns_checkpoint and self._is_checkpoint_eligible():
+                self._sync_with_checkpoints(state, transformer, counter)
+            else:
+                snapshot = copy.deepcopy(state) if had_saved else None
+                for record in self.get_records():
+                    self._write_record(record, state, transformer, counter)
+                if had_saved:
+                    # A stale position (e.g. left by an earlier version of the
+                    # stream) must not outlive a completed load.
+                    self._finish_checkpoint(state, _CheckpointRun(snapshot, None, True))
 
             return counter.value
+
+    def _write_record(self, record: Dict, state: Dict, transformer: Transformer, counter) -> None:
+        """Transforms and writes one record and syncs its children."""
+        transformed_record = transformer.transform(
+            record, self.schema, self.metadata
+        )
+        if self.is_selected():
+            write_record(self.tap_stream_id, transformed_record)
+            counter.increment()
+
+        for child in self.child_to_sync:
+            child.sync(state=state, transformer=transformer, parent_obj=record)
+
+    # ------------------------------------------------------------------
+    # Eligibility
+    # ------------------------------------------------------------------
+    def _is_checkpoint_eligible(self) -> bool:
+        """A stream may checkpoint only if it has a single, named primary key
+        to order and resume by, defines no ordering of its own, and has no
+        descendants.
+
+        A descendant (even one without a bookmark today) disqualifies the
+        stream: a resume skips the parents before the checkpoint, so a child
+        bookmark could later move past data under a skipped parent.
+        """
+        key_properties = self.key_properties
+        return bool(
+            isinstance(key_properties, list)
+            and len(key_properties) == 1
+            and isinstance(key_properties[0], str)
+            and key_properties[0]
+            and not self.parent
+            and not self.children
+            and not self.child_to_sync
+            and '$orderby' not in self.params
+        )
+
+    def _checkpoint_order(self) -> str:
+        """Identifies the extraction order a saved position refers to."""
+        return f"{self.key_properties[0]} asc"
+
+    # ------------------------------------------------------------------
+    # State
+    # ------------------------------------------------------------------
+    def _stream_bookmark(self, state: Dict) -> Optional[Dict]:
+        """Returns this stream's bookmark dict, or None if state is missing
+        or malformed (state is untrusted input)."""
+        bookmarks = state.get('bookmarks') if isinstance(state, dict) else None
+        if not isinstance(bookmarks, dict):
+            return None
+        bookmark = bookmarks.get(self.tap_stream_id)
+        return bookmark if isinstance(bookmark, dict) else None
+
+    def _has_resume_fields(self, state: Dict) -> bool:
+        bookmark = self._stream_bookmark(state)
+        return bool(bookmark) and (RESUME_AFTER_KEY in bookmark or RESUME_ORDER_KEY in bookmark)
+
+    def _load_resume_position(self, state: Dict) -> Optional[str]:
+        """Returns the saved position if it is safe to resume from, otherwise
+        None (and the load starts from the beginning)."""
+        bookmark = self._stream_bookmark(state)
+        if not bookmark or not (RESUME_AFTER_KEY in bookmark or RESUME_ORDER_KEY in bookmark):
+            return None
+
+        position = bookmark.get(RESUME_AFTER_KEY)
+        order = bookmark.get(RESUME_ORDER_KEY)
+        if not isinstance(position, str) or not GUID_PATTERN.match(position):
+            LOGGER.warning(
+                "Stream: %s ignoring saved resume position: it is missing or not a valid "
+                "GUID. Doing a full load.", self.tap_stream_id)
+            return None
+        if order != self._checkpoint_order():
+            LOGGER.warning(
+                "Stream: %s ignoring saved resume position: it belongs to a different order "
+                "('%s', expected '%s'). Doing a full load.",
+                self.tap_stream_id, order, self._checkpoint_order())
+            return None
+        return position
+
+    def _remove_resume_fields(self, state: Dict) -> bool:
+        """Removes this stream's resume fields from `state` in place and
+        returns whether anything was removed. A bookmark left empty by the
+        removal is dropped, so a finished stream leaves no trace in state."""
+        bookmark = self._stream_bookmark(state)
+        if bookmark is None:
+            return False
+        removed = False
+        for field in (RESUME_AFTER_KEY, RESUME_ORDER_KEY):
+            if field in bookmark:
+                del bookmark[field]
+                removed = True
+        if removed and not bookmark:
+            del state['bookmarks'][self.tap_stream_id]
+        return removed
+
+    def _emit_checkpoint(self, run: _CheckpointRun) -> None:
+        """Emits STATE with the position of the last completed page.
+
+        Built from the start-of-stream snapshot so only this stream's resume
+        fields differ from what the stream started with.
+        """
+        emitted = copy.deepcopy(run.snapshot)
+        if not isinstance(emitted.get('bookmarks'), dict):
+            emitted['bookmarks'] = {}
+        bookmark = emitted['bookmarks'].get(self.tap_stream_id)
+        if not isinstance(bookmark, dict):
+            bookmark = emitted['bookmarks'][self.tap_stream_id] = {}
+        bookmark[RESUME_AFTER_KEY] = run.last_key
+        bookmark[RESUME_ORDER_KEY] = self._checkpoint_order()
+        write_state(emitted)
+        run.written = True
+
+    def _finish_checkpoint(self, state: Dict, run: _CheckpointRun) -> None:
+        """Clears the checkpoint from live state and, if one was saved or
+        written, emits STATE without it. Used both when a load completes and
+        to withdraw a checkpoint that can no longer be trusted."""
+        self._remove_resume_fields(state)
+        if run.written or run.had_saved:
+            emitted = copy.deepcopy(run.snapshot)
+            self._remove_resume_fields(emitted)
+            write_state(emitted)
+            run.written = False
+            run.had_saved = False
+
+    # ------------------------------------------------------------------
+    # Request building
+    # ------------------------------------------------------------------
+    def _build_params(self, base_params: Dict, resume_after: Optional[str]) -> Dict:
+        """Orders by the primary key and, when resuming, keeps only the rows
+        after the saved key. A filter the stream already has is parenthesised
+        and AND-ed so `or` inside it cannot widen the resume filter.
+
+        `resume_after` is a validated GUID, which OData takes unquoted.
+        """
+        key = self.key_properties[0]
+        params = dict(base_params)
+        params['$orderby'] = f"{key} asc"
+        if resume_after:
+            resume_filter = f"{key} gt {resume_after}"
+            existing = params.get('$filter')
+            params['$filter'] = f"({existing}) and {resume_filter}" if existing else resume_filter
+        return params
+
+    # ------------------------------------------------------------------
+    # Checkpointed sync
+    # ------------------------------------------------------------------
+    def _sync_with_checkpoints(self, state: Dict, transformer: Transformer, counter) -> None:
+        """Reads the entity ordered by its primary key, saving the position
+        after every completed page, and clears it when the load completes.
+
+        Anything that makes the checkpoint untrustworthy degrades to the plain
+        full load this stream did before checkpoints existed.
+        """
+        base_params = dict(self.params)
+        run = _CheckpointRun(
+            snapshot=copy.deepcopy(state),
+            resume_after=self._load_resume_position(state),
+            had_saved=self._has_resume_fields(state),
+        )
+        ordered = True
+
+        while True:
+            if ordered:
+                self.params = self._build_params(base_params, run.resume_after)
+                if run.resume_after:
+                    LOGGER.info("Stream: %s resuming after %s=%s", self.tap_stream_id,
+                                self.key_properties[0], run.resume_after)
+            else:
+                self.params = dict(base_params)
+
+            try:
+                self._read_pages(state, transformer, counter, run, ordered)
+                break
+            except _RestartAsPlainLoad:
+                ordered = False
+                run.enabled = False
+                run.resume_after = None
+
+        self._finish_checkpoint(state, run)
+
+    def _read_pages(self, state: Dict, transformer: Transformer, counter,
+                    run: _CheckpointRun, ordered: bool) -> None:
+        """Writes every page, checkpointing after each completed page that is
+        followed by another one."""
+        pages = self.get_pages()
+        page_count = 0
+        while True:
+            try:
+                page = next(pages)
+            except StopIteration:
+                return
+            except QUERY_REJECTED_ERRORS as exc:
+                # Only the first request of an ordered read can be a problem
+                # with ordering/filtering itself; later failures are real
+                # interruptions and must propagate.
+                if not ordered or page_count:
+                    raise
+                LOGGER.warning(
+                    "Stream: %s the ordered/filtered query was rejected (%s). "
+                    "Falling back to a full load without checkpoints.",
+                    self.tap_stream_id, exc)
+                raise _RestartAsPlainLoad() from exc
+            page_count += 1
+
+            for raw_record in page:
+                record = self.normalize_record(raw_record)
+                if run.enabled:
+                    self._observe_record(state, record, run)
+                self._write_record(record, state, transformer, counter)
+
+            # A checkpoint is written only once every record of the page (and
+            # anything depending on it) is complete, so it never gets ahead of
+            # data not yet written. The last page needs none: the load is done.
+            if run.enabled and self.has_next_page and page:
+                self._emit_checkpoint(run)
+
+    def _observe_record(self, state: Dict, record: Dict, run: _CheckpointRun) -> None:
+        """Runs the order guard on a record. On a violation checkpointing
+        stops for this run and any checkpoint is withdrawn; a resumed read
+        (which skipped earlier rows) is restarted as a plain full load."""
+        try:
+            run.observe(record.get(self.key_properties[0]))
+        except _OrderViolation as exc:
+            LOGGER.warning(
+                "Stream: %s stopping checkpoints for this run: %s. Withdrawing any saved "
+                "checkpoint.", self.tap_stream_id, exc)
+            run.enabled = False
+            self._finish_checkpoint(state, run)
+            if run.resume_after:
+                LOGGER.warning(
+                    "Stream: %s restarting as a full load because the resumed read "
+                    "can't be trusted.", self.tap_stream_id)
+                raise _RestartAsPlainLoad() from exc
 
 
 class ParentBaseStream(IncrementalStream):

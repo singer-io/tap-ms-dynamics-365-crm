@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.0
+  * `FULL_TABLE` streams now resume an interrupted load. Eligible streams
+    are read ordered by the primary key and save `resume_after` / `resume_order` in state after each completed page. The next run continues with `$filter=<pk> gt <resume_after>`, Ineligible streams, or ones that fail the order check, do a normal full load.
+
 ## 1.2.0
   * OData annotation field name suffixes (`@...`) are now added into schema and
     normalized to a lowercase, underscore-separated form. [#14](https://github.com/singer-io/tap-ms-dynamics-365-crm/pull/14)
