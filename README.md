@@ -29,6 +29,65 @@ The tap covers three module categories. Each entity maps to one Singer stream, n
 - Streams without `modifiedon` → `FULL_TABLE`
 
 
+## Resuming an interrupted FULL_TABLE load
+
+A `FULL_TABLE` stream has no bookmark, so a failure part-way through used to
+mean the next run started from the beginning. Eligible streams now save a
+resume position while they run.
+
+**How it works**
+
+- The entity is read with `$orderby=<primary key> asc`.
+- After each completed page that is followed by another page, the tap emits a
+  `STATE` message containing the primary key of the page's last record:
+
+  ```json
+  {"bookmarks": {"<stream>": {"resume_after": "<guid>", "resume_order": "<pk> asc"}}}
+  ```
+
+- If the load is interrupted, the next run adds `$filter=<pk> gt <resume_after>`
+  (AND-ed with any filter the stream already has) and reads only the remaining
+  rows, continuing to checkpoint from there.
+- When a selected root stream finishes loading (including a load that fell
+  back to a plain full load), both fields are removed from state, so a finished
+  stream leaves no bookmark, exactly as before.
+- Streams of at most one page never emit a checkpoint.
+- Re-reads at a boundary cannot happen (`gt` is strict and the key is unique),
+  and targets upsert on the primary key regardless.
+
+Dataverse sorts GUIDs the way SQL Server does (not as strings), so the tap
+checks the order with that comparison. The resume position is only valid for
+the order named in `resume_order`.
+
+**Eligibility.** A stream checkpoints only if it is selected, is a root stream
+(no parent), has exactly one primary key, defines no `$orderby` of its own and
+has no child streams. Any other stream behaves exactly as before. A stream
+with descendants is excluded on purpose: resuming skips the parents before the
+checkpoint, which could let a child's bookmark move past data that appeared
+under a skipped parent.
+
+**Safety fallbacks.** The tap never fails because of checkpointing; it logs a
+warning and does a normal full load when:
+
+- the saved state is missing, malformed, not a GUID, or tied to a different
+  order (it is ignored, never trusted);
+- the server rejects the ordered or filtered first request (HTTP 400/405/422);
+- a record's key is missing, is not a GUID, repeats, or arrives out of order.
+  Checkpointing stops for the run and any checkpoint already written is
+  withdrawn. If this happens while resuming, the stream is re-read from the
+  start.
+
+**Known exclusions.** Some entities are virtual or not backed by SQL Server
+(for example `aaduser` and `msdyn_solutionhistory` return GUIDs in string order,
+`msdyn_solutioncomponentsummary` has a non-GUID key) and trip the order guard,
+so they always load in full. Entities that Dataverse rejects outright fail the
+same way they did before.
+
+**Limitation.** A saved position has no expiry. Rows inserted before the saved
+position while the job was down are not picked up until the next load that
+starts from the beginning.
+
+
 ## Authentication
 
 The tap supports two authentication flows:
