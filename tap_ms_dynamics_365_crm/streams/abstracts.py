@@ -41,7 +41,7 @@ RESUME_ORDER_KEY = 'resume_order'
 # is matched against this before it is used in a `$filter` expression, so a
 # tampered state file can never inject into the query.
 GUID_PATTERN = re.compile(
-    r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+    r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z'
 )
 
 # Dataverse is backed by SQL Server, which does NOT order `uniqueidentifier`
@@ -58,6 +58,20 @@ QUERY_REJECTED_ERRORS = (
     MSDynamics365CrmMethodNotAllowedError,
     MSDynamics365CrmUnprocessableEntityError,
 )
+
+# Checkpointing relies on the source honouring `$orderby` and `$filter <pk> gt`
+# as one consistent contract. Observing the rows read so far can't prove that
+# (a source that ignores `$orderby` can look ordered on the first pages), so
+# eligibility is decided up front instead: only Standard tables, which
+# Dataverse stores in SQL Server, qualify. Virtual tables (served by an
+# external data provider, e.g. aaduser) and any other table type do not.
+CHECKPOINT_TABLE_TYPE = 'Standard'
+
+# Standard tables known to break the contract anyway. Their key is not unique
+# (verified against a live org), so a `gt` resume could skip rows.
+CHECKPOINT_EXCLUDED_STREAMS = frozenset([
+    'systemuserauthorizationchangetracker',
+])
 
 # Requesting annotations surfaces the Dataverse-computed properties
 # (formatted display values, and for lookups the referenced entity's
@@ -843,6 +857,9 @@ class FullTableStream(BaseStream):
     """
     replication_method = "FULL_TABLE"
     replication_keys = []
+    # Dataverse `TableType` of the entity (set by get_streams()). Unknown
+    # (None) is treated as not eligible.
+    table_type = None
 
     def sync(
         self,
@@ -889,9 +906,10 @@ class FullTableStream(BaseStream):
     # Eligibility
     # ------------------------------------------------------------------
     def _is_checkpoint_eligible(self) -> bool:
-        """A stream may checkpoint only if it has a single, named primary key
-        to order and resume by, defines no ordering of its own, and has no
-        descendants.
+        """A stream may checkpoint only if the source is known to honour
+        ordering and range filtering (a Standard table that is not
+        excluded), it has a single, named primary key to order and resume by,
+        it defines no ordering of its own, and it has no descendants.
 
         A descendant (even one without a bookmark today) disqualifies the
         stream: a resume skips the parents before the checkpoint, so a child
@@ -899,7 +917,9 @@ class FullTableStream(BaseStream):
         """
         key_properties = self.key_properties
         return bool(
-            isinstance(key_properties, list)
+            self.table_type == CHECKPOINT_TABLE_TYPE
+            and self.tap_stream_id not in CHECKPOINT_EXCLUDED_STREAMS
+            and isinstance(key_properties, list)
             and len(key_properties) == 1
             and isinstance(key_properties[0], str)
             and key_properties[0]

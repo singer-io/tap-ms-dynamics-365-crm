@@ -16,10 +16,12 @@ from tap_ms_dynamics_365_crm.exceptions import (
     MSDynamics365CrmInternalServerError,
 )
 from tap_ms_dynamics_365_crm.streams.abstracts import (
+    BaseStream,
     FullTableStream,
     GUID_PATTERN,
     sql_guid_sort_key,
 )
+from tap_ms_dynamics_365_crm.streams.streams import get_streams, get_table_types
 
 ABSTRACTS = "tap_ms_dynamics_365_crm.streams.abstracts"
 BASE_URL = "https://org.api.crm.dynamics.com/api/data/v9.2"
@@ -95,6 +97,7 @@ def make_stream(source, selected=True, key_properties=None, **attrs):
     stream.schema = {}
     stream.catalog = MagicMock()
     stream.metadata = {(): {"selected": selected}}
+    stream.table_type = "Standard"
     for name, value in attrs.items():
         setattr(stream, name, value)
     return stream
@@ -290,6 +293,30 @@ class TestIneligibleStreams(CheckpointTestCase):
                 source = FakeSource(make_keys(5), page_size=2)
                 self.assert_plain_load(make_stream(source, **attr), source, 5)
 
+    def test_table_type_other_than_standard_or_unknown_is_ineligible(self):
+        for table_type in ("Virtual", "Elastic", "", None):
+            with self.subTest(table_type=table_type):
+                source = FakeSource(make_keys(5), page_size=2)
+                self.assert_plain_load(make_stream(source, table_type=table_type), source, 5)
+
+    def test_excluded_stream_is_ineligible(self):
+        source = FakeSource(make_keys(5), page_size=2)
+        stream = make_stream(source)
+        stream.tap_stream_id = "systemuserauthorizationchangetracker"
+        self.assert_plain_load(stream, source, 5)
+
+    def test_source_ignoring_orderby_cannot_lose_rows_on_resume(self):
+        """A source that ignores $orderby could emit a checkpoint before any
+        violation is visible and then silently skip rows on resume. Such a
+        source (not a Standard table) must never checkpoint at all."""
+        a, b, c, d = sorted(make_keys(4), key=sql_guid_sort_key)
+        natural = [b, c, a, d]
+
+        source = FakeSource(natural, page_size=2, honour_order=False, fail_on_request=2)
+        self.run_sync(make_stream(source, table_type="Virtual"), {}, raises=InterruptedError_)
+
+        self.assertEqual(self.states, [])  # nothing to resume from, so nothing can be skipped
+
     def test_stream_with_own_orderby_is_ineligible(self):
         source = FakeSource(make_keys(5), page_size=2)
         stream = make_stream(source, params={'$orderby': 'name asc'})
@@ -353,7 +380,8 @@ class TestOrderGuard(CheckpointTestCase):
         self.assertEqual(self.states, [])
 
     def test_bad_keys_stop_checkpointing(self):
-        for label, bad in (("missing", None), ("blank", ""), ("wrong type", 5), ("not a guid", "abc")):
+        for label, bad in (("missing", None), ("blank", ""), ("wrong type", 5), ("not a guid", "abc"),
+                           ("trailing newline", make_keys(1, seed=99)[0] + "\n")):
             with self.subTest(bad=label):
                 keys = make_keys(6)
                 source = FakeSource(keys, page_size=3)
@@ -445,6 +473,8 @@ class TestFallbacks(CheckpointTestCase):
             'position not a guid': {'bookmarks': {'competitor': {'resume_after': 'zzz', 'resume_order': ORDER}}},
             'filter injection': {'bookmarks': {'competitor': {
                 'resume_after': f"{keys[0]} or 1 eq 1", 'resume_order': ORDER}}},
+            'trailing newline': {'bookmarks': {'competitor': {
+                'resume_after': f"{keys[0]}\n", 'resume_order': ORDER}}},
             'order missing': {'bookmarks': {'competitor': {'resume_after': keys[0]}}},
             'different order': {'bookmarks': {'competitor': {'resume_after': keys[0], 'resume_order': 'name asc'}}},
         }
@@ -454,6 +484,55 @@ class TestFallbacks(CheckpointTestCase):
                 self.run_sync(make_stream(source), copy.deepcopy(state))
                 self.assertEqual(len(self.written_keys), 4)
                 self.assertEqual(source.requests[0][1], {'$orderby': ORDER})
+
+
+class TestGetTableTypes(unittest.TestCase):
+
+    def test_maps_logical_names_to_table_types(self):
+        client = MagicMock()
+        client.make_request.return_value = {'value': [
+            {'LogicalName': 'systemform', 'TableType': 'Standard'},
+            {'LogicalName': 'aaduser', 'TableType': 'Virtual'},
+            {'LogicalName': None, 'TableType': 'Standard'},
+            {'LogicalName': 'noType'},
+        ]}
+        self.assertEqual(get_table_types(client),
+                         {'systemform': 'Standard', 'aaduser': 'Virtual', 'noType': None})
+        self.assertEqual(client.make_request.call_args.kwargs['params'],
+                         {'$select': 'LogicalName,TableType'})
+
+    def test_request_failure_or_malformed_response_means_nothing_is_known(self):
+        client = MagicMock()
+        client.make_request.side_effect = MSDynamics365CrmBadRequestError("no TableType")
+        self.assertEqual(get_table_types(client), {})
+        for response in (None, 'text', {}, {'value': 'x'}, MagicMock()):
+            with self.subTest(response=response):
+                client.make_request.side_effect = None
+                client.make_request.return_value = response
+                self.assertEqual(get_table_types(client), {})
+
+    @patch('tap_ms_dynamics_365_crm.streams.streams.get_table_types')
+    @patch('tap_ms_dynamics_365_crm.streams.streams.build_entity_metadata')
+    @patch('tap_ms_dynamics_365_crm.streams.streams.flatten_entity_attributes')
+    def test_get_streams_sets_table_type_on_full_table_streams_for_sync_only(
+        self, mock_flatten, mock_build, mock_table_types
+    ):
+        mock_build.side_effect = lambda client: [{'LogicalName': 'systemform', 'Key': 'formid',
+                                                  'EntitySetName': 'systemforms', 'Properties': {}}]
+        mock_flatten.return_value = {'formid': {'type': 'Edm.Guid'}}
+        mock_table_types.return_value = {'systemform': 'Standard'}
+        client = MagicMock()
+        client.max_pagesize = 5000
+        client.config = {}
+
+        streams = get_streams(client, create_schema=False)
+        self.assertEqual(streams['systemform'].table_type, 'Standard')
+
+        mock_table_types.reset_mock()
+        with patch.object(BaseStream, 'check_access', return_value=True):
+            streams = get_streams(client, create_schema=True)
+        mock_table_types.assert_not_called()
+        self.assertIsNone(streams['systemform'].table_type)
 
 
 class TestHelpers(unittest.TestCase):
@@ -485,9 +564,10 @@ class TestHelpers(unittest.TestCase):
 
     def test_guid_pattern_rejects_non_guid_values(self):
         self.assertTrue(GUID_PATTERN.match(make_keys(1)[0]))
-        for value in ("", "abc", "{%s}" % make_keys(1)[0], make_keys(1)[0] + " or 1 eq 1", None):
+        for value in ("", "abc", "{%s}" % make_keys(1)[0], make_keys(1)[0] + " or 1 eq 1",
+                      make_keys(1)[0] + "\n", make_keys(1)[0] + "\r\n"):
             with self.subTest(value=value):
-                self.assertFalse(GUID_PATTERN.match(value or ""))
+                self.assertFalse(GUID_PATTERN.match(value))
 
     def test_get_pages_reports_whether_more_pages_follow(self):
         source = FakeSource(make_keys(5), page_size=2)
@@ -497,7 +577,3 @@ class TestHelpers(unittest.TestCase):
         for page in stream.get_pages():
             flags.append((len(page), stream.has_next_page))
         self.assertEqual(flags, [(2, True), (2, True), (1, False)])
-
-
-if __name__ == '__main__':
-    unittest.main()

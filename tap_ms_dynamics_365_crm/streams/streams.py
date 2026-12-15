@@ -1,3 +1,4 @@
+import requests
 import singer
 
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +13,7 @@ from tap_ms_dynamics_365_crm.streams.abstracts import (
     IncrementalStream,
     FullTableStream
 )
-from tap_ms_dynamics_365_crm.exceptions import MSDynamics365CrmForbiddenError
+from tap_ms_dynamics_365_crm.exceptions import MSDynamics365CrmError, MSDynamics365CrmForbiddenError
 
 LOGGER = singer.get_logger()
 
@@ -283,6 +284,36 @@ def _check_access_and_reconcile_schema(stream_obj) -> tuple:
         could_validate_schema = stream_obj.add_missing_schema_fields_from_sample() is not None
     return accessible, could_validate_schema
 
+def get_table_types(client: Client) -> dict:
+    """Returns {logical name: Dataverse `TableType`} for every entity.
+
+    Only used at sync time to decide which FULL_TABLE streams may checkpoint
+    (see abstracts.py:CHECKPOINT_TABLE_TYPE). It is a separate, best-effort
+    request, not part of the discovery `$select`, so an org that doesn't
+    expose `TableType` can't break discovery. On any failure nothing is
+    known, so no stream checkpoints and every stream loads exactly as before.
+    """
+    try:
+        results = client.make_request(
+            method='GET',
+            path='EntityDefinitions',
+            params={"$select": "LogicalName,TableType"},
+        )
+    except (MSDynamics365CrmError, requests.exceptions.RequestException) as exc:
+        LOGGER.warning(
+            "Could not read entity table types (%s); FULL_TABLE streams will "
+            "load without resume checkpoints.", exc)
+        return {}
+
+    entities = results.get('value') if isinstance(results, dict) else None
+    if not isinstance(entities, list):
+        return {}
+    return {
+        entity.get('LogicalName'): entity.get('TableType')
+        for entity in entities
+        if isinstance(entity, dict) and entity.get('LogicalName')
+    }
+
 def get_streams(client: Client, create_schema: bool = True) -> dict:
     """Builds stream objects for all entities in MS Dynamics and returns a dict
     of stream_name: stream_obj.
@@ -300,6 +331,8 @@ def get_streams(client: Client, create_schema: bool = True) -> dict:
     # Streams whose schema is built and only need the (I/O-bound) access
     # check -- run concurrently below instead of one at a time.
     pending_access_check = []  # [(stream_name, stream_obj), ...], discovery order
+    # Table types are only needed when syncing, to gate FULL_TABLE checkpoints.
+    table_types = {} if create_schema else get_table_types(client)
 
     # dynamically build streams by iterating over entities and calling build_schema()
     for stream in build_entity_metadata(client):
@@ -331,6 +364,8 @@ def get_streams(client: Client, create_schema: bool = True) -> dict:
         stream_obj.path = stream_endpoint
         stream_obj.replication_method = replication_method
 
+        if replication_method == 'FULL_TABLE':
+            stream_obj.table_type = table_types.get(stream_name)
         if replication_method == 'INCREMENTAL':
             stream_obj.replication_keys = [replication_key]
             stream_obj.valid_replication_keys = [replication_key]
