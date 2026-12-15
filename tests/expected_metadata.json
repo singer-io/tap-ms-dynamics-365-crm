@@ -178,6 +178,17 @@
     "obeys_start_date": true,
     "api_limit": 100
   },
+  "agentactivity": {
+    "primary_keys": [
+      "agentactivityid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
   "agentfeeditem": {
     "primary_keys": [
       "agentfeeditemid"
@@ -827,15 +838,6 @@
       "modifiedon"
     ],
     "obeys_start_date": true,
-    "api_limit": 100
-  },
-  "attributeimageconfig": {
-    "primary_keys": [
-      "attributeimageconfigid"
-    ],
-    "replication_method": "FULL_TABLE",
-    "replication_keys": [],
-    "obeys_start_date": false,
     "api_limit": 100
   },
   "attributemaskingrule": {
@@ -2212,15 +2214,6 @@
   "entitydataprovider": {
     "primary_keys": [
       "entitydataproviderid"
-    ],
-    "replication_method": "FULL_TABLE",
-    "replication_keys": [],
-    "obeys_start_date": false,
-    "api_limit": 100
-  },
-  "entityimageconfig": {
-    "primary_keys": [
-      "entityimageconfigid"
     ],
     "replication_method": "FULL_TABLE",
     "replication_keys": [],
@@ -3692,6 +3685,28 @@
     "obeys_start_date": true,
     "api_limit": 100
   },
+  "msdyn_agentcoachscopeexclusion": {
+    "primary_keys": [
+      "msdyn_agentcoachscopeexclusionid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_agentcoachscorecardsettings": {
+    "primary_keys": [
+      "msdyn_agentcoachscorecardsettingsid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
   "msdyn_agentconfiguration": {
     "primary_keys": [
       "msdyn_agentconfigurationid"
@@ -3772,6 +3787,94 @@
   "msdyn_agentgroupregion": {
     "primary_keys": [
       "msdyn_agentgroupregionid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_agenticharnessconversation": {
+    "primary_keys": [
+      "msdyn_agenticharnessconversationid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_agenticharnessturn": {
+    "primary_keys": [
+      "msdyn_agenticharnessturnid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_agenticsimulationplan": {
+    "primary_keys": [
+      "msdyn_agenticsimulationplanid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_agenticsimulationplanrun": {
+    "primary_keys": [
+      "msdyn_agenticsimulationplanrunid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_agenticsimulationpolicy": {
+    "primary_keys": [
+      "msdyn_agenticsimulationpolicyid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_agenticsimulationscenario": {
+    "primary_keys": [
+      "msdyn_agenticsimulationscenarioid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_agenticsimulationscenariopolicy": {
+    "primary_keys": [
+      "msdyn_agenticsimulationscenariopolicyid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_agenticsimulationscenariorun": {
+    "primary_keys": [
+      "msdyn_agenticsimulationscenariorunid"
     ],
     "replication_method": "INCREMENTAL",
     "replication_keys": [
@@ -5277,6 +5380,28 @@
     "obeys_start_date": true,
     "api_limit": 100
   },
+  "msdyn_bucoachingimpactrecord": {
+    "primary_keys": [
+      "msdyn_bucoachingimpactrecordid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_bucoachingrecord": {
+    "primary_keys": [
+      "msdyn_bucoachingrecordid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
   "msdyn_bulkassigntoqueueapiprivilege": {
     "primary_keys": [
       "msdyn_bulkassigntoqueueapiprivilegeid"
@@ -5324,6 +5449,17 @@
   "msdyn_businessprofile": {
     "primary_keys": [
       "msdyn_businessprofileid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_butrainingrecord": {
+    "primary_keys": [
+      "msdyn_butrainingrecordid"
     ],
     "replication_method": "INCREMENTAL",
     "replication_keys": [
@@ -6783,6 +6919,39 @@
     "obeys_start_date": true,
     "api_limit": 100
   },
+  "msdyn_crmfeeditem": {
+    "primary_keys": [
+      "msdyn_crmfeeditemid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_crmfeedjobrun": {
+    "primary_keys": [
+      "msdyn_crmfeedjobrunid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_crmfeedsetting": {
+    "primary_keys": [
+      "msdyn_crmfeedsettingid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
   "msdyn_csadminconfig": {
     "primary_keys": [
       "msdyn_csadminconfigid"
@@ -6797,6 +6966,50 @@
   "msdyn_cskeyvalueconfig": {
     "primary_keys": [
       "msdyn_cskeyvalueconfigid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_csrcoachingimpactrecord": {
+    "primary_keys": [
+      "msdyn_csrcoachingimpactrecordid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_csrcoachingrecord": {
+    "primary_keys": [
+      "msdyn_csrcoachingrecordid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_csrinsightsprocessingstate": {
+    "primary_keys": [
+      "msdyn_csrinsightsprocessingstateid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_csrtrainingrecord": {
+    "primary_keys": [
+      "msdyn_csrtrainingrecordid"
     ],
     "replication_method": "INCREMENTAL",
     "replication_keys": [
@@ -7171,6 +7384,17 @@
   "msdyn_databaseversion": {
     "primary_keys": [
       "msdyn_databaseversionid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_dataclassification": {
+    "primary_keys": [
+      "msdyn_dataclassificationid"
     ],
     "replication_method": "INCREMENTAL",
     "replication_keys": [
@@ -8913,6 +9137,28 @@
     "obeys_start_date": true,
     "api_limit": 100
   },
+  "msdyn_historicalqea": {
+    "primary_keys": [
+      "msdyn_historicalqeaid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_historicalqeabacklog": {
+    "primary_keys": [
+      "msdyn_historicalqeabacklogid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
   "msdyn_icdextension": {
     "primary_keys": [
       "msdyn_icdextensionid"
@@ -10146,6 +10392,28 @@
   "msdyn_leadmodelconfig": {
     "primary_keys": [
       "msdyn_leadmodelconfigid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_learningcontent": {
+    "primary_keys": [
+      "msdyn_learningcontentid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_learningplan": {
+    "primary_keys": [
+      "msdyn_learningplanid"
     ],
     "replication_method": "INCREMENTAL",
     "replication_keys": [
@@ -13058,6 +13326,17 @@
     "obeys_start_date": true,
     "api_limit": 100
   },
+  "msdyn_proficiencythreshold": {
+    "primary_keys": [
+      "msdyn_proficiencythresholdid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
   "msdyn_profilepicker": {
     "primary_keys": [
       "msdyn_profilepickerid"
@@ -13083,6 +13362,17 @@
   "msdyn_promptmessagetemplate": {
     "primary_keys": [
       "msdyn_promptmessagetemplateid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_promptsimulationrun": {
+    "primary_keys": [
+      "msdyn_promptsimulationrunid"
     ],
     "replication_method": "INCREMENTAL",
     "replication_keys": [
@@ -13556,6 +13846,17 @@
   "msdyn_recording": {
     "primary_keys": [
       "msdyn_recordingid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_recordingdownloadlog": {
+    "primary_keys": [
+      "msdyn_recordingdownloadlogid"
     ],
     "replication_method": "INCREMENTAL",
     "replication_keys": [
@@ -14508,6 +14809,17 @@
     "obeys_start_date": true,
     "api_limit": 100
   },
+  "msdyn_scorecardgenerationtracker": {
+    "primary_keys": [
+      "msdyn_scorecardgenerationtrackerid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
   "msdyn_screenrecording": {
     "primary_keys": [
       "msdyn_screenrecordingid"
@@ -14847,6 +15159,17 @@
     "obeys_start_date": false,
     "api_limit": 100
   },
+  "msdyn_sha_configuration": {
+    "primary_keys": [
+      "msdyn_sha_configurationid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
   "msdyn_shareasconfiguration": {
     "primary_keys": [
       "msdyn_shareasconfigurationid"
@@ -14883,6 +15206,50 @@
   "msdyn_similarentitiesfeatureimportance": {
     "primary_keys": [
       "msdyn_similarentitiesfeatureimportanceid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_simulatedconversation": {
+    "primary_keys": [
+      "msdyn_simulatedconversationid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_simulatedtrainingsession": {
+    "primary_keys": [
+      "msdyn_simulatedtrainingsessionid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_simulationrun": {
+    "primary_keys": [
+      "msdyn_simulationrunid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_simulationtracker": {
+    "primary_keys": [
+      "msdyn_simulationtrackerid"
     ],
     "replication_method": "INCREMENTAL",
     "replication_keys": [
@@ -15089,6 +15456,17 @@
   "msdyn_speakeraudiosamples": {
     "primary_keys": [
       "msdyn_speakeraudiosamplesid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_sqaleadfailure": {
+    "primary_keys": [
+      "msdyn_sqaleadfailureid"
     ],
     "replication_method": "INCREMENTAL",
     "replication_keys": [
@@ -15707,9 +16085,86 @@
     "obeys_start_date": true,
     "api_limit": 100
   },
+  "msdyn_trainingassignment": {
+    "primary_keys": [
+      "msdyn_trainingassignmentid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_trainingassignmentdraft": {
+    "primary_keys": [
+      "msdyn_trainingassignmentdraftid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_trainingassignmentitem": {
+    "primary_keys": [
+      "msdyn_trainingassignmentitemid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_trainingknowledgecheck": {
+    "primary_keys": [
+      "msdyn_trainingknowledgecheckid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_trainingmanualcontent": {
+    "primary_keys": [
+      "msdyn_trainingmanualcontentid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_trainingpreviewsession": {
+    "primary_keys": [
+      "msdyn_trainingpreviewsessionid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
   "msdyn_trainingresult": {
     "primary_keys": [
       "msdyn_trainingresultid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_trainingscenario": {
+    "primary_keys": [
+      "msdyn_trainingscenarioid"
     ],
     "replication_method": "INCREMENTAL",
     "replication_keys": [
@@ -15732,6 +16187,105 @@
   "msdyn_transcript": {
     "primary_keys": [
       "msdyn_transcriptid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_transformationasset": {
+    "primary_keys": [
+      "msdyn_transformationassetid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_transformationconversationstate": {
+    "primary_keys": [
+      "msdyn_transformationconversationstateid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_transformationdocument": {
+    "primary_keys": [
+      "msdyn_transformationdocumentid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_transformationjob": {
+    "primary_keys": [
+      "msdyn_transformationjobid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_transformationjobdefinition": {
+    "primary_keys": [
+      "msdyn_transformationjobdefinitionid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_transformationjobtracker": {
+    "primary_keys": [
+      "msdyn_transformationjobtrackerid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_transformationrun": {
+    "primary_keys": [
+      "msdyn_transformationrunid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_transformationskillmap": {
+    "primary_keys": [
+      "msdyn_transformationskillmapid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_transformationtranscript": {
+    "primary_keys": [
+      "msdyn_transformationtranscriptid"
     ],
     "replication_method": "INCREMENTAL",
     "replication_keys": [
@@ -16040,6 +16594,17 @@
   "msdyn_voiceprintmanagementactivity": {
     "primary_keys": [
       "msdyn_voiceprintmanagementactivityid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
+    "api_limit": 100
+  },
+  "msdyn_voiceprintmanagementapiprivilege": {
+    "primary_keys": [
+      "msdyn_voiceprintmanagementapiprivilegeid"
     ],
     "replication_method": "INCREMENTAL",
     "replication_keys": [
@@ -19092,6 +19657,17 @@
     "replication_method": "FULL_TABLE",
     "replication_keys": [],
     "obeys_start_date": false,
+    "api_limit": 100
+  },
+  "securityincident": {
+    "primary_keys": [
+      "securityincidentid"
+    ],
+    "replication_method": "INCREMENTAL",
+    "replication_keys": [
+      "modifiedon"
+    ],
+    "obeys_start_date": true,
     "api_limit": 100
   },
   "semanticmodelsetting": {
