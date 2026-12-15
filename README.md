@@ -60,11 +60,15 @@ checks the order with that comparison. The resume position is only valid for
 the order named in `resume_order`.
 
 **Eligibility.** A stream checkpoints only if it is selected, is a root stream
-(no parent), has exactly one primary key, defines no `$orderby` of its own and
-has no child streams. Any other stream behaves exactly as before. A stream
-with descendants is excluded on purpose: resuming skips the parents before the
-checkpoint, which could let a child's bookmark move past data that appeared
-under a skipped parent.
+(no parent), is a Dataverse `Standard` table (stored in SQL Server, so ordering
+and `gt` filtering are part of the platform contract), has exactly one primary
+key, defines no `$orderby` of its own, has no child streams and is not in the
+exclusion list. `Virtual`/`Elastic` tables, or a table type that can't be read,
+make a stream ineligible. This is decided up front because checking the rows
+read so far can't prove a source honours ordering. A stream with descendants is
+excluded on purpose: resuming skips the parents before the checkpoint, which
+could let a child's bookmark move past data that appeared under a skipped
+parent. Any other stream behaves exactly as before.
 
 **Safety fallbacks.** The tap never fails because of checkpointing; it logs a
 warning and does a normal full load when:
@@ -77,11 +81,11 @@ warning and does a normal full load when:
   withdrawn. If this happens while resuming, the stream is re-read from the
   start.
 
-**Known exclusions.** Some entities are virtual or not backed by SQL Server
-(for example `aaduser` and `msdyn_solutionhistory` return GUIDs in string order,
-`msdyn_solutioncomponentsummary` has a non-GUID key) and trip the order guard,
-so they always load in full. Entities that Dataverse rejects outright fail the
-same way they did before.
+**Known exclusions.** `Virtual` tables (for example `aaduser`,
+`msdyn_solutionhistory`, `msdyn_solutioncomponentsummary`) and
+`systemuserauthorizationchangetracker` (non-unique key) never checkpoint and
+always load in full. Entities that Dataverse rejects outright fail the same
+way they did before.
 
 **Limitation.** A saved position has no expiry. Rows inserted before the saved
 position while the job was down are not picked up until the next load that
