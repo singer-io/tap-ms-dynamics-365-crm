@@ -97,6 +97,13 @@ class BaseStream(ABC):
         # mapping doesn't yet know should be in the schema.
         self.live_sample_keys = set()
 
+        # Normalized name -> raw value for the same live sampled record
+        # (see check_access()), used by add_missing_schema_fields_from_sample()
+        # to infer a schema matching the field's actual value (see
+        # _infer_schema_for_sample_value()) instead of always assuming a
+        # string.
+        self.live_sample_record: Dict[str, Any] = {}
+
         # Normalized names of fields deliberately left out of the schema
         # (e.g. Image blob columns -- see streams.py:BLOB_ATTRIBUTE_TYPES)
         # that add_missing_schema_fields_from_sample() must not resurrect
@@ -307,22 +314,10 @@ class BaseStream(ABC):
         propagates, since silently excluding a stream for an unrelated
         programming error would hide real defects.
 
-        Credential/authentication failures (a failure to acquire or refresh
-        an access token, or a 401 from a live API call) are NOT treated as a
-        per-entity access problem: they mean the configured credentials are
-        invalid, expired, or have been revoked, so no further request can
-        succeed either. These are logged as an error and re-raised so the
-        whole discovery run fails loudly instead of silently excluding every
-        remaining entity one at a time.
-
-        Retryable transport/server failures (429, 5xx, timeouts, connection
-        errors) are also NOT treated as "inaccessible": the client's own
-        backoff already retries these internally, so reaching this method
-        means retries were exhausted without ever getting a conclusive
-        answer. Excluding the entity here would silently produce an
-        incomplete catalog that looks successful. These are logged as an
-        error and re-raised instead, so discovery fails visibly rather than
-        omitting a possibly-valid entity.
+        Credential/authentication failures (token refresh failure, or a 401
+        from a live call) and retryable transport/server failures (429,
+        5xx, timeouts, connection errors) are also NOT treated as
+        "inaccessible".
         """
         endpoint = self.get_url_endpoint()
 
@@ -338,9 +333,10 @@ class BaseStream(ABC):
             )
             records = response.get(self.data_key, []) if isinstance(response, dict) else []
             if records:
-                self.live_sample_keys = {
-                    normalize_field_name(key) for key in records[0].keys()
+                self.live_sample_record = {
+                    normalize_field_name(key): value for key, value in records[0].items()
                 }
+                self.live_sample_keys = set(self.live_sample_record.keys())
             return True
         except (MSDynamics365CrmAuthenticationError, MSDynamics365CrmUnauthorizedError) as exc:
             LOGGER.error(
@@ -434,26 +430,36 @@ class BaseStream(ABC):
     # drowning out genuine gaps (e.g. the Integer/BigInt one) in noise.
     _ODATA_PROTOCOL_ENVELOPE_KEYS = frozenset(['odata_etag', 'odata_type'])
 
+    @staticmethod
+    def _infer_schema_for_sample_value(value: Any) -> Dict:
+        """Infers a JSON schema for a self-healed field from its live
+        sampled value, instead of always assuming a string
+
+        `dict`/`list` get an unconstrained nested schema so Transformer
+        passes their contents through as-is; `list` still needs an (empty)
+        `items` schema, or Transformer raises a KeyError. Falls back to a
+        nullable string when `value` is `None` or an unhandled type.
+        """
+        if isinstance(value, bool):
+            return {'type': ['null', 'boolean']}
+        if isinstance(value, int):
+            return {'type': ['null', 'integer']}
+        if isinstance(value, float):
+            return {'type': ['null', 'number']}
+        if isinstance(value, dict):
+            return {'type': ['null', 'object']}
+        if isinstance(value, list):
+            return {'type': ['null', 'array'], 'items': {}}
+        return {'type': ['null', 'string']}
+
     def add_missing_schema_fields_from_sample(self) -> Optional[Set[str]]:
         """Adds any field seen in the live sample (captured by
-        check_access()) that is missing from the discovered schema, instead
-        of silently dropping it -- e.g. an annotation Dataverse emits for an
-        AttributeType our static mapping doesn't know about yet (this is
-        exactly how the Integer/BigInt/Decimal/Double formatted-value gap
-        went unnoticed for a while). Every added field gets the same safe,
-        always-valid nullable string type -- a wrong guess just means an
-        over-wide type, not data loss.
+        check_access()) that's missing from the discovered schema, instead
+        of silently dropping it.
 
         Fields in `self.ignored_fields` (e.g. Image blob columns) are
         exempt: they were left out of the schema deliberately, so a live
         sample returning them must not resurrect them here.
-
-        Returns the set of field names added (possibly empty, if nothing
-        was missing). Returns None if check_access() never sampled a record
-        (e.g. the table is empty) -- there was nothing to validate the
-        schema against this run. The caller (get_streams()) collects these
-        into a single end-of-discovery summary instead of logging per
-        stream here.
         """
         if not self.live_sample_keys:
             return None
@@ -468,12 +474,15 @@ class BaseStream(ABC):
             return missing
 
         for field_name in missing:
-            self.schema['properties'][field_name] = {'type': ['null', 'string']}
+            self.schema['properties'][field_name] = self._infer_schema_for_sample_value(
+                self.live_sample_record.get(field_name)
+            )
 
         LOGGER.warning(
             "Stream: %s -- live response included field(s) not present in "
-            "the discovered schema; added automatically with a generic "
-            "string type so no data is silently dropped: %s",
+            "the discovered schema; added automatically with a type "
+            "inferred from the sampled value so no data is silently "
+            "dropped or corrupted: %s",
             self.tap_stream_id, sorted(missing),
         )
         return missing

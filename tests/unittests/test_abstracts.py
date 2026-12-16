@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import MagicMock, patch, call
 import requests
+from singer import Transformer
 from tap_ms_dynamics_365_crm.streams.abstracts import BaseStream, IncrementalStream, FullTableStream
 from tap_ms_dynamics_365_crm.client import AUTH_METHOD_AUTHORIZATION_CODE, AUTH_METHOD_CLIENT_CREDENTIALS
 from tap_ms_dynamics_365_crm.exceptions import (
@@ -53,7 +54,8 @@ class TestBaseStreamCheckAccess(unittest.TestCase):
     def test_check_access_captures_live_sample_keys_from_response(self):
         """check_access() samples the same single-record response it already
         requests for access verification, so add_missing_schema_fields_from_sample()
-        can later compare it against the discovered schema."""
+        can later compare it against the discovered schema, and infer a
+        schema for any gap from the sampled value (`live_sample_record`)."""
         stream, client = self._make_stream()
         client.make_request.return_value = {
             "value": [{
@@ -67,6 +69,10 @@ class TestBaseStreamCheckAccess(unittest.TestCase):
             stream.live_sample_keys,
             {"name", "aug_bezoekfrequentie_odata_community_display_v1_formatted_value"},
         )
+        self.assertEqual(
+            stream.live_sample_record,
+            {"name": "Acme", "aug_bezoekfrequentie_odata_community_display_v1_formatted_value": "3"},
+        )
 
     def test_check_access_leaves_live_sample_keys_empty_when_no_records(self):
         """An empty result set (e.g. a table with no rows yet) leaves
@@ -77,6 +83,7 @@ class TestBaseStreamCheckAccess(unittest.TestCase):
 
         self.assertTrue(stream.check_access())
         self.assertEqual(stream.live_sample_keys, set())
+        self.assertEqual(stream.live_sample_record, {})
 
     def test_check_access_returns_false_on_forbidden(self):
         stream, client = self._make_stream(tap_stream_id="some_entity")
@@ -348,8 +355,9 @@ class TestAddMissingSchemaFieldsFromSample(unittest.TestCase):
 
         warning.assert_called_once_with(
             "Stream: %s -- live response included field(s) not present in "
-            "the discovered schema; added automatically with a generic "
-            "string type so no data is silently dropped: %s",
+            "the discovered schema; added automatically with a type "
+            "inferred from the sampled value so no data is silently "
+            "dropped or corrupted: %s",
             "account", ['surprise_field'],
         )
 
@@ -430,6 +438,138 @@ class TestAddMissingSchemaFieldsFromSample(unittest.TestCase):
         self.assertEqual(added, {'surprise_field'})
         self.assertIn('surprise_field', stream.schema['properties'])
         self.assertNotIn('odata_etag', stream.schema['properties'])
+
+    def test_infers_schema_from_sampled_value_instead_of_defaulting_to_string(self):
+        """A self-healed field's schema is inferred from its actual sampled
+        value (`live_sample_record`, populated by check_access()) rather
+        than always being a generic string -- otherwise singer.Transformer
+        would corrupt a non-string value once synced (see
+        _infer_schema_for_sample_value())."""
+        stream = self._make_stream()
+        stream.schema = {'properties': {}}
+        stream.live_sample_keys = {
+            'surprise_int', 'surprise_float', 'surprise_bool', 'surprise_object',
+            'surprise_array', 'surprise_string', 'surprise_null',
+        }
+        stream.live_sample_record = {
+            'surprise_int': 42,
+            'surprise_float': 3.14,
+            'surprise_bool': True,
+            'surprise_object': {'a': 1},
+            'surprise_array': [1, 2],
+            'surprise_string': 'hello',
+            'surprise_null': None,
+        }
+
+        stream.add_missing_schema_fields_from_sample()
+
+        properties = stream.schema['properties']
+        self.assertEqual(properties['surprise_int'], {'type': ['null', 'integer']})
+        self.assertEqual(properties['surprise_float'], {'type': ['null', 'number']})
+        self.assertEqual(properties['surprise_bool'], {'type': ['null', 'boolean']})
+        self.assertEqual(properties['surprise_object'], {'type': ['null', 'object']})
+        self.assertEqual(properties['surprise_array'], {'type': ['null', 'array'], 'items': {}})
+        self.assertEqual(properties['surprise_string'], {'type': ['null', 'string']})
+        # A null sample value carries no type information, so it falls
+        # back to the previous, safe nullable-string default.
+        self.assertEqual(properties['surprise_null'], {'type': ['null', 'string']})
+
+    def test_infers_schema_defaults_to_string_when_value_not_sampled(self):
+        """When `live_sample_record` has no entry for a missing field (e.g.
+        a caller that only set `live_sample_keys` directly), the fallback
+        remains the previous, safe nullable-string default."""
+        stream = self._make_stream()
+        stream.schema = {'properties': {}}
+        stream.live_sample_keys = {'surprise_field'}
+
+        stream.add_missing_schema_fields_from_sample()
+
+        self.assertEqual(
+            stream.schema['properties']['surprise_field'], {'type': ['null', 'string']}
+        )
+
+    def test_self_healed_numeric_and_object_fields_survive_transformation(self):
+        """End-to-end regression test for the data-corruption this fixes:
+        previously, every self-healed field got a nullable-string schema,
+        so singer.Transformer stringified a sampled integer (42 -> '42')
+        and a sampled nested object (-> its Python repr string), silently
+        losing their real type/structure once synced."""
+        stream = self._make_stream()
+        stream.schema = {'properties': {}}
+        stream.live_sample_keys = {'surprise_int', 'surprise_object'}
+        stream.live_sample_record = {
+            'surprise_int': 42,
+            'surprise_object': {'nested': 'value'},
+        }
+
+        stream.add_missing_schema_fields_from_sample()
+
+        full_schema = {'type': 'object', 'properties': stream.schema['properties']}
+        with Transformer() as transformer:
+            transformed = transformer.transform(
+                {'surprise_int': 42, 'surprise_object': {'nested': 'value'}}, full_schema,
+            )
+
+        self.assertEqual(transformed['surprise_int'], 42)
+        self.assertEqual(transformed['surprise_object'], {'nested': 'value'})
+
+
+class TestInferSchemaForSampleValue(unittest.TestCase):
+    """Test BaseStream._infer_schema_for_sample_value, the type-inference
+    helper add_missing_schema_fields_from_sample() uses so a self-healed
+    field's schema matches its actual sampled value instead of always
+    being a generic (and, for non-string values, data-corrupting) string."""
+
+    def test_bool_infers_boolean(self):
+        self.assertEqual(
+            BaseStream._infer_schema_for_sample_value(True), {'type': ['null', 'boolean']}
+        )
+        self.assertEqual(
+            BaseStream._infer_schema_for_sample_value(False), {'type': ['null', 'boolean']}
+        )
+
+    def test_int_infers_integer(self):
+        self.assertEqual(
+            BaseStream._infer_schema_for_sample_value(42), {'type': ['null', 'integer']}
+        )
+
+    def test_bool_checked_before_int_since_bool_is_an_int_subclass(self):
+        """`isinstance(True, int)` is True in Python, so bool must be
+        checked first or every boolean sample would be misinferred as an
+        integer."""
+        self.assertNotEqual(
+            BaseStream._infer_schema_for_sample_value(True), {'type': ['null', 'integer']}
+        )
+
+    def test_float_infers_number(self):
+        self.assertEqual(
+            BaseStream._infer_schema_for_sample_value(3.14), {'type': ['null', 'number']}
+        )
+
+    def test_str_infers_string(self):
+        self.assertEqual(
+            BaseStream._infer_schema_for_sample_value('hello'), {'type': ['null', 'string']}
+        )
+
+    def test_dict_infers_unconstrained_object(self):
+        self.assertEqual(
+            BaseStream._infer_schema_for_sample_value({'a': 1}), {'type': ['null', 'object']}
+        )
+
+    def test_list_infers_array_with_empty_items_schema(self):
+        """An `items` key is required: singer.Transformer raises a KeyError
+        on an array schema that omits it."""
+        self.assertEqual(
+            BaseStream._infer_schema_for_sample_value([1, 2]),
+            {'type': ['null', 'array'], 'items': {}},
+        )
+
+    def test_none_falls_back_to_string(self):
+        self.assertEqual(
+            BaseStream._infer_schema_for_sample_value(None), {'type': ['null', 'string']}
+        )
+
+
 
 
 class TestBaseStreamPagination(unittest.TestCase):
