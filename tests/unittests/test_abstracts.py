@@ -47,7 +47,36 @@ class TestBaseStreamCheckAccess(unittest.TestCase):
             method='GET',
             endpoint="https://org.api.crm.dynamics.com/api/data/v9.2/competitors",
             params={'$top': 1},
+            headers={'Prefer': 'odata.include-annotations="*"'},
         )
+
+    def test_check_access_captures_live_sample_keys_from_response(self):
+        """check_access() samples the same single-record response it already
+        requests for access verification, so add_missing_schema_fields_from_sample()
+        can later compare it against the discovered schema."""
+        stream, client = self._make_stream()
+        client.make_request.return_value = {
+            "value": [{
+                "name": "Acme",
+                "aug_bezoekfrequentie@OData.Community.Display.V1.FormattedValue": "3",
+            }]
+        }
+
+        self.assertTrue(stream.check_access())
+        self.assertEqual(
+            stream.live_sample_keys,
+            {"name", "aug_bezoekfrequentie_odata_community_display_v1_formatted_value"},
+        )
+
+    def test_check_access_leaves_live_sample_keys_empty_when_no_records(self):
+        """An empty result set (e.g. a table with no rows yet) leaves
+        live_sample_keys empty instead of raising -- there's simply nothing
+        to reconcile the schema against."""
+        stream, client = self._make_stream()
+        client.make_request.return_value = {"value": []}
+
+        self.assertTrue(stream.check_access())
+        self.assertEqual(stream.live_sample_keys, set())
 
     def test_check_access_returns_false_on_forbidden(self):
         stream, client = self._make_stream(tap_stream_id="some_entity")
@@ -263,6 +292,145 @@ class TestBaseStreamCheckAccess(unittest.TestCase):
                 stream.check_access()
 
         warning.assert_not_called()
+
+
+class TestAddMissingSchemaFieldsFromSample(unittest.TestCase):
+    """Test BaseStream.add_missing_schema_fields_from_sample, which
+    self-heals the schema against fields a live record actually contains
+    but the static AttributeType-driven schema (build_schema()) didn't
+    produce -- the gap behind the Integer/BigInt/Decimal/Double ticket."""
+
+    def _make_stream(self):
+        client = MagicMock()
+        client.max_pagesize = 5000
+        client.config = {}
+        stream = ConcreteStream(client=client)
+        stream.tap_stream_id = "account"
+        return stream
+
+    def test_adds_field_present_in_sample_but_missing_from_schema(self):
+        stream = self._make_stream()
+        stream.schema = {'properties': {'name': {'type': ['null', 'string']}}}
+        stream.live_sample_keys = {
+            'name', 'aug_bezoekfrequentie_odata_community_display_v1_formatted_value',
+        }
+
+        added = stream.add_missing_schema_fields_from_sample()
+
+        self.assertEqual(
+            added, {'aug_bezoekfrequentie_odata_community_display_v1_formatted_value'}
+        )
+        self.assertEqual(
+            stream.schema['properties']['aug_bezoekfrequentie_odata_community_display_v1_formatted_value'],
+            {'type': ['null', 'string']},
+        )
+        # Existing properties are untouched.
+        self.assertEqual(stream.schema['properties']['name'], {'type': ['null', 'string']})
+
+    def test_returns_empty_set_and_does_not_log_when_nothing_missing(self):
+        stream = self._make_stream()
+        stream.schema = {'properties': {'name': {'type': ['null', 'string']}}}
+        stream.live_sample_keys = {'name'}
+
+        with patch('tap_ms_dynamics_365_crm.streams.abstracts.LOGGER.warning') as warning:
+            added = stream.add_missing_schema_fields_from_sample()
+
+        self.assertEqual(added, set())
+        warning.assert_not_called()
+
+    def test_logs_added_fields_with_stream_id_and_names(self):
+        stream = self._make_stream()
+        stream.schema = {'properties': {}}
+        stream.live_sample_keys = {'surprise_field'}
+
+        with patch('tap_ms_dynamics_365_crm.streams.abstracts.LOGGER.warning') as warning:
+            stream.add_missing_schema_fields_from_sample()
+
+        warning.assert_called_once_with(
+            "Stream: %s -- live response included field(s) not present in "
+            "the discovered schema; added automatically with a generic "
+            "string type so no data is silently dropped: %s",
+            "account", ['surprise_field'],
+        )
+
+    def test_no_live_sample_keys_returns_none_and_adds_nothing(self):
+        """A stream check_access() never sampled a record for (e.g. an
+        empty table) leaves the schema untouched and returns None -- the
+        caller (get_streams()) distinguishes this from "validated, nothing
+        missing" (which returns an empty set) to log a single end-of-run
+        summary instead of logging here per stream."""
+        stream = self._make_stream()
+        stream.schema = {'properties': {'name': {'type': ['null', 'string']}}}
+
+        with patch('tap_ms_dynamics_365_crm.streams.abstracts.LOGGER.warning') as warning, \
+             patch('tap_ms_dynamics_365_crm.streams.abstracts.LOGGER.info') as info:
+            added = stream.add_missing_schema_fields_from_sample()
+
+        self.assertIsNone(added)
+        self.assertEqual(list(stream.schema['properties'].keys()), ['name'])
+        warning.assert_not_called()
+        info.assert_not_called()
+
+    def test_ignores_odata_protocol_envelope_keys(self):
+        """'@odata.etag' (present on every Dataverse record) and
+        '@odata.type' normalize to real-looking field names but are OData
+        protocol artifacts, not Dataverse attributes -- they must never be
+        "discovered" as a missing schema field."""
+        stream = self._make_stream()
+        stream.schema = {'properties': {'name': {'type': ['null', 'string']}}}
+        stream.live_sample_keys = {'name', 'odata_etag', 'odata_type'}
+
+        with patch('tap_ms_dynamics_365_crm.streams.abstracts.LOGGER.warning') as warning:
+            added = stream.add_missing_schema_fields_from_sample()
+
+        self.assertEqual(added, set())
+        self.assertNotIn('odata_etag', stream.schema['properties'])
+        self.assertNotIn('odata_type', stream.schema['properties'])
+        warning.assert_not_called()
+
+    def test_ignores_odata_protocol_keys_while_still_adding_genuine_gaps(self):
+        """A genuine missing field is still added even when '@odata.etag'
+        is also present in the same sample."""
+        stream = self._make_stream()
+        stream.schema = {'properties': {'name': {'type': ['null', 'string']}}}
+        stream.live_sample_keys = {'name', 'odata_etag', 'surprise_field'}
+
+        added = stream.add_missing_schema_fields_from_sample()
+
+        self.assertEqual(added, {'surprise_field'})
+        self.assertIn('surprise_field', stream.schema['properties'])
+
+    def test_ignores_fields_in_ignored_fields(self):
+        """A field deliberately left out of the schema (e.g. an Image/File
+        blob column -- see streams.py:BLOB_ATTRIBUTE_TYPES) and recorded in
+        `ignored_fields` must never be resurrected just because a live
+        sample happens to return it."""
+        stream = self._make_stream()
+        stream.schema = {'properties': {'name': {'type': ['null', 'string']}}}
+        stream.ignored_fields = {'entityimage'}
+        stream.live_sample_keys = {'name', 'entityimage'}
+
+        with patch('tap_ms_dynamics_365_crm.streams.abstracts.LOGGER.warning') as warning:
+            added = stream.add_missing_schema_fields_from_sample()
+
+        self.assertEqual(added, set())
+        self.assertNotIn('entityimage', stream.schema['properties'])
+        warning.assert_not_called()
+
+    def test_ignores_ignored_fields_while_still_adding_genuine_gaps(self):
+        """A genuine missing field is still added even when an
+        `ignored_fields` entry is also present in the same sample."""
+        stream = self._make_stream()
+        stream.schema = {'properties': {'name': {'type': ['null', 'string']}}}
+        stream.ignored_fields = {'entityimage'}
+        stream.live_sample_keys = {'name', 'entityimage', 'surprise_field'}
+
+        added = stream.add_missing_schema_fields_from_sample()
+
+        self.assertEqual(added, {'surprise_field'})
+        self.assertIn('surprise_field', stream.schema['properties'])
+        self.assertNotIn('odata_etag', stream.schema['properties'])
+
 
 class TestBaseStreamPagination(unittest.TestCase):
     """Test pagination behavior in BaseStream.get_records"""

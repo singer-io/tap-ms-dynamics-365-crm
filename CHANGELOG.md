@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.0
+  * Fixed missing formatted-value fields for numeric and EntityName attributes. [#16](https://github.com/singer-io/tap-ms-dynamics-365-crm/pull/16)
+  * Discovery now self-heals missing schema fields.
+
 ## 1.2.0
   * OData annotation field name suffixes (`@...`) are now added into schema and
     normalized to a lowercase, underscore-separated form. [#14](https://github.com/singer-io/tap-ms-dynamics-365-crm/pull/14)

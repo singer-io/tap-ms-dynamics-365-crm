@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Iterator
+from typing import Any, Dict, Iterator, Optional, Set
 import requests
 from singer import (
     Transformer,
@@ -90,6 +90,18 @@ class BaseStream(ABC):
         self.schema = {}
         self.headers = {'Accept': 'application/json'}
         self.bookmark_value = None
+
+        # Populated by check_access() from a live sampled record; used by
+        # add_missing_schema_fields_from_sample() to self-heal the schema
+        # against fields Dataverse actually returns but our static type
+        # mapping doesn't yet know should be in the schema.
+        self.live_sample_keys = set()
+
+        # Normalized names of fields deliberately left out of the schema
+        # (e.g. Image/File blob columns -- see streams.py:BLOB_ATTRIBUTE_TYPES)
+        # that add_missing_schema_fields_from_sample() must not resurrect
+        # just because a live sample happens to return them.
+        self.ignored_fields: Set[str] = set()
 
         self.max_pagesize = self.client.max_pagesize if self.client else MAX_PAGESIZE
         configured_page_size = None
@@ -315,7 +327,20 @@ class BaseStream(ABC):
         endpoint = self.get_url_endpoint()
 
         try:
-            self.client.make_request(method='GET', endpoint=endpoint, params={'$top': 1})
+            # Requesting annotations here (the same single-record call used
+            # just to verify access) costs nothing extra, and lets
+            # add_missing_schema_fields_from_sample() see every field
+            # Dataverse actually returns -- including any annotation our
+            # static AttributeType mapping doesn't know about yet.
+            response = self.client.make_request(
+                method='GET', endpoint=endpoint, params={'$top': 1},
+                headers={'Prefer': ANNOTATIONS_PREFER},
+            )
+            records = response.get(self.data_key, []) if isinstance(response, dict) else []
+            if records:
+                self.live_sample_keys = {
+                    normalize_field_name(key) for key in records[0].keys()
+                }
             return True
         except (MSDynamics365CrmAuthenticationError, MSDynamics365CrmUnauthorizedError) as exc:
             LOGGER.error(
@@ -398,6 +423,60 @@ class BaseStream(ABC):
                 str(exc),
             )
             return False
+
+    # Pure OData protocol envelope keys. These normalize to a real-looking
+    # field name (e.g. '@odata.etag' -> 'odata_etag' via normalize_field_name())
+    # but are never actual Dataverse attributes -- Dataverse stamps
+    # '@odata.etag' on every record of every entity for optimistic
+    # concurrency, and some entities also carry '@odata.type'. Without
+    # excluding them, every single stream would "discover" these as a
+    # missing field on every run, adding a useless column everywhere and
+    # drowning out genuine gaps (e.g. the Integer/BigInt one) in noise.
+    _ODATA_PROTOCOL_ENVELOPE_KEYS = frozenset(['odata_etag', 'odata_type'])
+
+    def add_missing_schema_fields_from_sample(self) -> Optional[Set[str]]:
+        """Adds any field seen in the live sample (captured by
+        check_access()) that is missing from the discovered schema, instead
+        of silently dropping it -- e.g. an annotation Dataverse emits for an
+        AttributeType our static mapping doesn't know about yet (this is
+        exactly how the Integer/BigInt/Decimal/Double formatted-value gap
+        went unnoticed for a while). Every added field gets the same safe,
+        always-valid nullable string type -- a wrong guess just means an
+        over-wide type, not data loss.
+
+        Fields in `self.ignored_fields` (e.g. Image/File blob columns) are
+        exempt: they were left out of the schema deliberately, so a live
+        sample returning them must not resurrect them here.
+
+        Returns the set of field names added (possibly empty, if nothing
+        was missing). Returns None if check_access() never sampled a record
+        (e.g. the table is empty) -- there was nothing to validate the
+        schema against this run. The caller (get_streams()) collects these
+        into a single end-of-discovery summary instead of logging per
+        stream here.
+        """
+        if not self.live_sample_keys:
+            return None
+
+        missing = (
+            self.live_sample_keys
+            - set(self.schema.get('properties', {}).keys())
+            - self._ODATA_PROTOCOL_ENVELOPE_KEYS
+            - self.ignored_fields
+        )
+        if not missing:
+            return missing
+
+        for field_name in missing:
+            self.schema['properties'][field_name] = {'type': ['null', 'string']}
+
+        LOGGER.warning(
+            "Stream: %s -- live response included field(s) not present in "
+            "the discovered schema; added automatically with a generic "
+            "string type so no data is silently dropped: %s",
+            self.tap_stream_id, sorted(missing),
+        )
+        return missing
 
 class IncrementalStream(BaseStream):
     """Base Class for Incremental Stream."""

@@ -1,5 +1,6 @@
 import sys
 import math
+import threading
 from typing import Any, Dict, Mapping, Optional, Tuple
 from datetime import datetime, timedelta
 import json
@@ -155,6 +156,12 @@ class Client:
 
         self._access_token = None
         self._expires_at = None
+        # Discovery now runs check_access() for many streams concurrently
+        # (see streams.py:DISCOVERY_ACCESS_CHECK_WORKERS), and they all
+        # share this one Client, so refreshing the token must be serialized
+        # -- otherwise multiple threads could notice it's expired at the
+        # same time and all try to refresh it at once.
+        self._token_lock = threading.Lock()
 
         self._session = session()
         self.base_url = f"{self.organization_uri}/api/data/v{self.api_version}"
@@ -313,14 +320,15 @@ class Client:
 
     def get_access_token(self) -> str:
         """Return access token if available or generate one."""
-        if self._access_token and self._expires_at and self._expires_at > datetime.now():
-            return self._access_token
+        with self._token_lock:
+            if self._access_token and self._expires_at and self._expires_at > datetime.now():
+                return self._access_token
 
-        if self.auth_method == AUTH_METHOD_CLIENT_CREDENTIALS:
-            self._acquire_access_token_client_credentials()
-        else:
-            self._refresh_access_token()
-        return self._access_token
+            if self.auth_method == AUTH_METHOD_CLIENT_CREDENTIALS:
+                self._acquire_access_token_client_credentials()
+            else:
+                self._refresh_access_token()
+            return self._access_token
 
     def _get_standard_headers(self):
         """Return standard headers for API request."""
