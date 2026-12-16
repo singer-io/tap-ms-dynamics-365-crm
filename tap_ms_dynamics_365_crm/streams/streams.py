@@ -129,10 +129,12 @@ VIRTUAL_ATTRIBUTE_TYPE_NAME_RESOLUTIONS = {
     FILE_ATTRIBUTE_TYPE_NAME: FILE_ATTRIBUTE_TYPE,
 }
 
-# File/Image columns hold unbounded blob content (e.g. attachments, photos,
-# audio recordings) that -- like Edm.Binary (see IGNORED_TYPES above) --
-# isn't useful synced as a base64 string: it can make individual rows huge
-# enough to repeatedly trip Dataverse's sandboxed response size limit (see
+# Image columns hold unbounded binary content (Dataverse returns a
+# thumbnail-sized image inline on an ordinary retrieve -- see
+# https://learn.microsoft.com/en-us/power-apps/developer/data-platform/image-column-data#:~:text=Return%20with%20Retrieve)
+# that -- like Edm.Binary (see IGNORED_TYPES above) -- isn't useful synced
+# as a base64 string: it can make individual rows huge enough to repeatedly
+# trip Dataverse's sandboxed response size limit (see
 # SANDBOX_MESSAGE_SIZE_EXCEEDED_CODE in abstracts.py), inflate memory/
 # network usage every single sync, and exceed most targets' column size
 # limits. Unlike Edm.Binary, these columns are usually never declared as a
@@ -141,7 +143,14 @@ VIRTUAL_ATTRIBUTE_TYPE_NAME_RESOLUTIONS = {
 # resolved AttributeType, and would otherwise slip past discovery
 # entirely and get added back in by add_missing_schema_fields_from_sample()
 # once a live sample reveals them (see BaseStream.ignored_fields).
-BLOB_ATTRIBUTE_TYPES = frozenset([IMAGE_ATTRIBUTE_TYPE, FILE_ATTRIBUTE_TYPE])
+#
+# File columns are deliberately NOT included here: per
+# https://learn.microsoft.com/en-us/power-apps/developer/data-platform/file-column-data#behavior-when-retrieving,
+# an ordinary retrieve returns only the file's identifier GUID, never its
+# binary content (that requires a separate chunked download call), so a
+# File column is just a small, safe scalar like any other and should stay
+# in the schema.
+BLOB_ATTRIBUTE_TYPES = frozenset([IMAGE_ATTRIBUTE_TYPE])
 
 REPLICATION_TO_STREAM_MAP = {
     'INCREMENTAL': IncrementalStream,
@@ -325,13 +334,20 @@ def get_streams(client: Client, create_schema: bool = True) -> dict:
             stream_obj.valid_replication_keys = [replication_key]
 
         # Fields the live sample mustn't resurrect even if Dataverse
-        # returns them (e.g. Image/File blob columns omitted by
-        # build_schema() above) -- see BLOB_ATTRIBUTE_TYPES and
-        # BaseStream.ignored_fields.
+        # returns them: Image blob columns omitted by build_schema() above
+        # via BLOB_ATTRIBUTE_TYPES, and Edm.Binary-declared properties
+        # build_schema() omits via IGNORED_TYPES -- both need to be listed
+        # here too, or a live sample would resurrect them as a generic
+        # string via BaseStream.ignored_fields's self-heal exemption,
+        # undoing the exclusion.
         stream_obj.ignored_fields = {
             normalize_field_name(attr_name)
             for attr_name, attribute_type in (stream.get('AttributeTypes') or {}).items()
             if attribute_type in BLOB_ATTRIBUTE_TYPES
+        } | {
+            normalize_field_name(attr_name)
+            for attr_name, attr_props in attributes.items()
+            if attr_props.get('type') in IGNORED_TYPES
         }
 
         if create_schema:
@@ -438,9 +454,9 @@ def build_schema(attributes: dict):
             continue
 
         if attr_props.get('attribute_type') in BLOB_ATTRIBUTE_TYPES:
-            # Image/File columns declared in $metadata CSDL under some
-            # other Edm.* type (so IGNORED_TYPES above doesn't catch them);
-            # see BLOB_ATTRIBUTE_TYPES for why they're omitted the same way.
+            # Image columns declared in $metadata CSDL under some other
+            # Edm.* type (so IGNORED_TYPES above doesn't catch them); see
+            # BLOB_ATTRIBUTE_TYPES for why they're omitted the same way.
             continue
 
         if dyn_type in MANAGED_PROPERTY_TYPES:

@@ -401,7 +401,7 @@ class TestAddMissingSchemaFieldsFromSample(unittest.TestCase):
         self.assertIn('surprise_field', stream.schema['properties'])
 
     def test_ignores_fields_in_ignored_fields(self):
-        """A field deliberately left out of the schema (e.g. an Image/File
+        """A field deliberately left out of the schema (e.g. an Image
         blob column -- see streams.py:BLOB_ATTRIBUTE_TYPES) and recorded in
         `ignored_fields` must never be resurrected just because a live
         sample happens to return it."""

@@ -439,11 +439,14 @@ class TestGetStreamsAccessFiltering(unittest.TestCase):
     def test_blob_attribute_types_are_recorded_as_ignored_fields(
         self, mock_flatten, mock_build_entity_metadata
     ):
-        """Image/File columns (resolved via AttributeTypes, see
+        """Image columns (resolved via AttributeTypes, see
         BLOB_ATTRIBUTE_TYPES) are recorded on the stream as `ignored_fields`
         -- regardless of whether they were even present in the flattened
         $metadata attributes -- so add_missing_schema_fields_from_sample()
-        knows never to resurrect them from a live sample."""
+        knows never to resurrect them from a live sample. File columns are
+        NOT recorded: Dataverse returns only a small file-ID GUID for them
+        on an ordinary retrieve, never binary content, so they stay a
+        normal, safe-to-sync scalar."""
         entity = self._entity('account')
         entity['AttributeTypes'] = {
             'entityimage': 'Image',
@@ -459,9 +462,33 @@ class TestGetStreamsAccessFiltering(unittest.TestCase):
         with patch.object(BaseStream, 'check_access', autospec=True, return_value=True):
             streams = get_streams(client, create_schema=True)
 
-        self.assertEqual(
-            streams['account'].ignored_fields, {'entityimage', 'msdyn_filecontent'}
-        )
+        self.assertEqual(streams['account'].ignored_fields, {'entityimage'})
+
+    @patch('tap_ms_dynamics_365_crm.streams.streams.build_entity_metadata')
+    @patch('tap_ms_dynamics_365_crm.streams.streams.flatten_entity_attributes')
+    def test_edm_binary_properties_are_also_recorded_as_ignored_fields(
+        self, mock_flatten, mock_build_entity_metadata
+    ):
+        """build_schema() also omits Edm.Binary-declared properties (see
+        IGNORED_TYPES) independently of BLOB_ATTRIBUTE_TYPES/AttributeTypes.
+        That exclusion must be mirrored into `ignored_fields` too, or a live
+        sample returning the field's content would resurrect it as a
+        generic string via add_missing_schema_fields_from_sample(), undoing
+        the Edm.Binary exclusion."""
+        entity = self._entity('account')
+        mock_build_entity_metadata.return_value = [entity]
+        mock_flatten.return_value = {
+            'documentbody': {'type': 'Edm.Binary'},
+            'modifiedon': {'type': 'Edm.DateTimeOffset'},
+        }
+
+        client = MagicMock()
+        client.max_pagesize = 5000
+        client.config = {}
+        with patch.object(BaseStream, 'check_access', autospec=True, return_value=True):
+            streams = get_streams(client, create_schema=True)
+
+        self.assertEqual(streams['account'].ignored_fields, {'documentbody'})
 
 
 class TestCallEntityDefinitions(unittest.TestCase):
@@ -681,9 +708,10 @@ class TestBuildEntityMetadata(unittest.TestCase):
         build_entity_metadata() must resolve the real type via
         `AttributeTypeName.Value` so multi-select columns still match
         FORMATTED_VALUE_ATTRIBUTE_TYPES and get their formatted-value
-        annotation during discovery, and so image/file columns are
-        identifiable as BLOB_ATTRIBUTE_TYPES, using the actual nested shape
-        Dataverse returns for AttributeTypeName."""
+        annotation during discovery, and so image/file columns resolve to
+        their real semantic type (only 'Image' is a BLOB_ATTRIBUTE_TYPES
+        member -- see that constant for why 'File' isn't), using the
+        actual nested shape Dataverse returns for AttributeTypeName."""
         mock_call_entity_definitions.return_value = [
             {
                 "LogicalName": "account", "EntitySetName": "accounts",
@@ -839,18 +867,26 @@ class TestBuildSchema(unittest.TestCase):
         schema = build_schema({'blob': {'type': 'Edm.Binary'}})
         self.assertNotIn('blob', schema['properties'])
 
-    def test_skips_image_and_file_blob_attribute_types(self):
-        """Image/File columns (e.g. entityimage, msdyn_filecontent) hold
-        unbounded blob content and are omitted from the schema the same
-        way Edm.Binary is, even though their declared Edm.* type (here
-        Edm.String, as Dataverse may report for such a column in
-        `$metadata`) isn't itself in IGNORED_TYPES -- see
-        BLOB_ATTRIBUTE_TYPES."""
+    def test_skips_image_blob_attribute_type(self):
+        """Image columns (e.g. entityimage) hold unbounded binary content
+        and are omitted from the schema the same way Edm.Binary is, even
+        though their declared Edm.* type (here Edm.String, as Dataverse
+        may report for such a column in `$metadata`) isn't itself in
+        IGNORED_TYPES -- see BLOB_ATTRIBUTE_TYPES."""
         schema = build_schema({
             'entityimage': {'type': 'Edm.String', 'attribute_type': 'Image'},
-            'msdyn_filecontent': {'type': 'Edm.String', 'attribute_type': 'File'},
         })
         self.assertEqual(schema['properties'], {})
+
+    def test_keeps_file_attribute_type(self):
+        """File columns (e.g. msdyn_filecontent) are NOT omitted: Dataverse
+        returns only a small file-ID GUID for them on an ordinary retrieve,
+        never binary content, so they're a normal, safe-to-sync scalar --
+        see BLOB_ATTRIBUTE_TYPES for why 'File' isn't a member."""
+        schema = build_schema({
+            'msdyn_filecontent': {'type': 'Edm.String', 'attribute_type': 'File'},
+        })
+        self.assertIn('msdyn_filecontent', schema['properties'])
 
     def test_maps_date_type_with_format(self):
         schema = build_schema({'modifiedon': {'type': 'Edm.DateTimeOffset'}})

@@ -98,7 +98,7 @@ class BaseStream(ABC):
         self.live_sample_keys = set()
 
         # Normalized names of fields deliberately left out of the schema
-        # (e.g. Image/File blob columns -- see streams.py:BLOB_ATTRIBUTE_TYPES)
+        # (e.g. Image blob columns -- see streams.py:BLOB_ATTRIBUTE_TYPES)
         # that add_missing_schema_fields_from_sample() must not resurrect
         # just because a live sample happens to return them.
         self.ignored_fields: Set[str] = set()
@@ -444,7 +444,7 @@ class BaseStream(ABC):
         always-valid nullable string type -- a wrong guess just means an
         over-wide type, not data loss.
 
-        Fields in `self.ignored_fields` (e.g. Image/File blob columns) are
+        Fields in `self.ignored_fields` (e.g. Image blob columns) are
         exempt: they were left out of the schema deliberately, so a live
         sample returning them must not resurrect them here.
 
