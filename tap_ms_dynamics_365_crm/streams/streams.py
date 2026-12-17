@@ -17,10 +17,12 @@ from tap_ms_dynamics_365_crm.exceptions import MSDynamics365CrmForbiddenError
 LOGGER = singer.get_logger()
 
 # Number of streams whose access/schema-reconciliation check (check_access(),
-# see get_streams()) runs concurrently during discovery. Each check is a
-# single lightweight `$top=1` request, so a small worker count is enough to
-# cut discovery time for tenants with hundreds of entities without sending
-# bursts large enough to make Dataverse throttling (429s) worse.
+# see get_streams()) runs concurrently during discovery. Each check is still
+# a single request (now `$top=SELF_HEAL_SAMPLE_SIZE`, see abstracts.py, to
+# sample multiple rows for schema self-healing instead of just one), so a
+# small worker count is enough to cut discovery time for tenants with
+# hundreds of entities without sending bursts large enough -- or payloads
+# large enough -- to make Dataverse throttling (429s) worse.
 DISCOVERY_ACCESS_CHECK_WORKERS = 5
 
 # Virtual entities originating from Dynamics 365 Finance & Operations (ERP)

@@ -330,7 +330,13 @@ class BaseStream(ABC):
         Credential/authentication failures (token refresh failure, or a 401
         from a live call) and retryable transport/server failures (429,
         5xx, timeouts, connection errors) are also NOT treated as
-        "inaccessible".
+        "inaccessible". Neither is a sample that's too wide for Dataverse's
+        sandboxed response size limit (0x8004029b): the probe retries with
+        a shrinking `$top` down to MIN_PAGESIZE (see SANDBOX_MESSAGE_SIZE_
+        EXCEEDED_CODE/_request_with_pagesize_halving()), and if even that
+        smallest sample still doesn't fit, the check is inconclusive, not
+        proof the entity is inaccessible -- so it's also re-raised instead
+        of excluding what may be a perfectly readable stream.
         """
         endpoint = self.get_url_endpoint()
 
@@ -341,10 +347,41 @@ class BaseStream(ABC):
             # Dataverse actually returns across several rows -- including
             # any annotation our static AttributeType mapping doesn't know
             # about yet -- not just whatever one row happens to contain.
-            response = self.client.make_request(
-                method='GET', endpoint=endpoint, params={'$top': SELF_HEAL_SAMPLE_SIZE},
-                headers={'Prefer': ANNOTATIONS_PREFER},
-            )
+            #
+            # Each retry below halves sample_size, so the number of
+            # possible attempts is bounded by how many times
+            # SELF_HEAL_SAMPLE_SIZE can be halved before reaching
+            # MIN_PAGESIZE -- mirrors _request_with_pagesize_halving().
+            max_attempts = 1
+            sample_size = SELF_HEAL_SAMPLE_SIZE
+            size = sample_size
+            while size > MIN_PAGESIZE:
+                size = max(size // 2, MIN_PAGESIZE)
+                max_attempts += 1
+
+            for attempt in range(max_attempts):
+                try:
+                    response = self.client.make_request(
+                        method='GET', endpoint=endpoint, params={'$top': sample_size},
+                        headers={'Prefer': ANNOTATIONS_PREFER},
+                    )
+                    break
+                except MSDynamics365CrmBadRequestError as exc:
+                    if (
+                        SANDBOX_MESSAGE_SIZE_EXCEEDED_CODE not in str(exc).lower()
+                        or attempt == max_attempts - 1
+                    ):
+                        raise
+                    sample_size = max(sample_size // 2, MIN_PAGESIZE)
+                    LOGGER.warning(
+                        "Stream: %s access-check sample (%s) hit "
+                        "SandboxMessageSizeExceeded (%s); retrying with a "
+                        "smaller sample size: %d.",
+                        self.tap_stream_id,
+                        SELF_HEAL_SAMPLE_SIZE,
+                        SANDBOX_MESSAGE_SIZE_EXCEEDED_CODE,
+                        sample_size,
+                    )
             records = response.get(self.data_key, []) if isinstance(response, dict) else []
             if records:
                 live_sample_record: Dict[str, Any] = {}
@@ -399,6 +436,20 @@ class BaseStream(ABC):
         except MSDynamics365CrmBadRequestError as exc:
             error_message = str(exc)
             error_message_lower = error_message.lower()
+
+            if SANDBOX_MESSAGE_SIZE_EXCEEDED_CODE in error_message_lower:
+                LOGGER.error(
+                    "Stream: %s access check could not be completed: even "
+                    "the smallest sample (%d row) exceeded Dataverse's "
+                    "sandboxed response size limit. This does NOT mean the "
+                    "entity is inaccessible -- the check was inconclusive. "
+                    "Error: '%s'",
+                    self.tap_stream_id,
+                    MIN_PAGESIZE,
+                    error_message,
+                )
+                raise
+
             if (
                 '0x80040265' in error_message_lower
                 and (

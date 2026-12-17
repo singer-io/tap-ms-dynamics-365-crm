@@ -115,6 +115,51 @@ class TestBaseStreamCheckAccess(unittest.TestCase):
         self.assertTrue(stream.check_access())
         self.assertEqual(stream.live_sample_record["surprise_int"], 42)
 
+    def test_check_access_halves_sample_size_and_retries_on_sandbox_message_size_exceeded(self):
+        """A 0x8004029b (SandboxMessageSizeExceeded) error on the wider
+        SELF_HEAL_SAMPLE_SIZE probe retries with a halved `$top` instead of
+        misclassifying the stream as inaccessible -- the probe is still
+        just checking access, not proof of a permission problem."""
+        stream, client = self._make_stream()
+        sandbox_error = MSDynamics365CrmBadRequestError(
+            "HTTP-error-code: 400, Error Code: 0x8004029b, "
+            "Error: SandboxMessageSizeExceeded"
+        )
+        client.make_request.side_effect = [
+            sandbox_error,
+            {"value": [{"name": "Acme"}]},
+        ]
+
+        self.assertTrue(stream.check_access())
+        self.assertEqual(client.make_request.call_count, 2)
+        retried_params = client.make_request.call_args_list[1][1]['params']
+        self.assertEqual(retried_params, {'$top': SELF_HEAL_SAMPLE_SIZE // 2})
+        self.assertEqual(stream.live_sample_record, {"name": "Acme"})
+
+    def test_check_access_reraises_sandbox_error_once_sample_size_floor_reached(self):
+        """Once the sample size can no longer be halved (MIN_PAGESIZE), a
+        persisting SandboxMessageSizeExceeded error is re-raised instead of
+        excluding the stream: this is an inconclusive response-size
+        problem, not proof the entity is inaccessible."""
+        stream, client = self._make_stream()
+        sandbox_error = MSDynamics365CrmBadRequestError(
+            "HTTP-error-code: 400, Error Code: 0x8004029b, "
+            "Error: SandboxMessageSizeExceeded"
+        )
+        client.make_request.side_effect = sandbox_error
+
+        with patch('tap_ms_dynamics_365_crm.streams.abstracts.LOGGER.error') as error:
+            with self.assertRaises(MSDynamics365CrmBadRequestError):
+                stream.check_access()
+
+        error.assert_called_once()
+        self.assertIn(
+            "even the smallest sample", error.call_args[0][0]
+        )
+        # Keeps retrying down to MIN_PAGESIZE=1 before giving up.
+        last_params = client.make_request.call_args_list[-1][1]['params']
+        self.assertEqual(last_params, {'$top': 1})
+
     def test_check_access_leaves_live_sample_keys_empty_when_no_records(self):
         """An empty result set (e.g. a table with no rows yet) leaves
         live_sample_keys empty instead of raising -- there's simply nothing
