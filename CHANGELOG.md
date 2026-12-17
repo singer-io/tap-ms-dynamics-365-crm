@@ -3,6 +3,7 @@
 ## 1.3.0
   * Fixed missing formatted-value fields for numeric and EntityName attributes. [#16](https://github.com/singer-io/tap-ms-dynamics-365-crm/pull/16)
   * Discovery now self-heals missing schema fields.
+  * `Image`-type columns are now excluded from the schema; most such columns were already excluded via the existing `Edm.Binary` check, so this only affects a narrow set of columns not declared in `$metadata`.
 
 ## 1.2.0
   * OData annotation field name suffixes (`@...`) are now added into schema and

@@ -31,6 +31,17 @@ LOGGER = get_logger()
 # streams.py:FORMATTED_VALUE_ATTRIBUTE_TYPES/LOOKUP_ATTRIBUTE_TYPES.
 ANNOTATIONS_PREFER = 'odata.include-annotations="*"'
 
+# Number of rows check_access() samples (via `$top`) to seed
+# live_sample_record/live_sample_keys for add_missing_schema_fields_from_sample().
+# A single row can easily have a null value (or lack a key entirely) for a
+# field that's populated on other rows, so self-heal would both miss the
+# field and, even when present, wrongly infer it as a generic string from
+# a null. Sampling a small, bounded number of rows -- not a full page,
+# to keep this access-check request cheap -- gives self-heal many more
+# chances to observe a real value, at the cost of one still-small request
+# per stream during discovery.
+SELF_HEAL_SAMPLE_SIZE = 20
+
 # Dataverse error code for "SandboxMessageSizeExceeded": the requested page
 # of (now annotation-enlarged) records exceeded the sandboxed plug-in
 # response size limit. Halving the page size and retrying, down to a floor
@@ -302,8 +313,10 @@ class BaseStream(ABC):
     def check_access(self) -> bool:
         """
         Verifies that the credentials can read at least one record from this
-        stream's entity set. Returns False (and logs a warning, never raises)
-        only for a *definitive* response that this entity is not accessible:
+        stream's entity set, sampling up to SELF_HEAL_SAMPLE_SIZE rows (see
+        add_missing_schema_fields_from_sample()). Returns False (and logs a
+        warning, never raises) only for a *definitive* response that this
+        entity is not accessible:
          - 403 Forbidden: credentials lack access to the entity.
          - 400 Bad Request with a RetrieveMultiple permission denial.
          - 404/405/409/412/413/other non-retryable HTTP errors: the endpoint
@@ -322,21 +335,35 @@ class BaseStream(ABC):
         endpoint = self.get_url_endpoint()
 
         try:
-            # Requesting annotations here (the same single-record call used
-            # just to verify access) costs nothing extra, and lets
+            # Requesting annotations here (the same small-sample call used
+            # just to verify access) costs only a small request, and lets
             # add_missing_schema_fields_from_sample() see every field
-            # Dataverse actually returns -- including any annotation our
-            # static AttributeType mapping doesn't know about yet.
+            # Dataverse actually returns across several rows -- including
+            # any annotation our static AttributeType mapping doesn't know
+            # about yet -- not just whatever one row happens to contain.
             response = self.client.make_request(
-                method='GET', endpoint=endpoint, params={'$top': 1},
+                method='GET', endpoint=endpoint, params={'$top': SELF_HEAL_SAMPLE_SIZE},
                 headers={'Prefer': ANNOTATIONS_PREFER},
             )
             records = response.get(self.data_key, []) if isinstance(response, dict) else []
             if records:
-                self.live_sample_record = {
-                    normalize_field_name(key): value for key, value in records[0].items()
-                }
-                self.live_sample_keys = set(self.live_sample_record.keys())
+                live_sample_record: Dict[str, Any] = {}
+                for record in records:
+                    for key, value in record.items():
+                        normalized_key = normalize_field_name(key)
+                        # Keep the first non-null value seen for this field
+                        # across the sample, so a field that's null on an
+                        # earlier row but populated on a later one still
+                        # has a usable value for
+                        # _infer_schema_for_sample_value(). The key itself
+                        # is recorded the first time it's seen regardless,
+                        # so live_sample_keys reflects every field observed
+                        # anywhere in the sample, not just on one row.
+                        if normalized_key not in live_sample_record \
+                                or live_sample_record[normalized_key] is None:
+                            live_sample_record[normalized_key] = value
+                self.live_sample_record = live_sample_record
+                self.live_sample_keys = set(live_sample_record.keys())
             return True
         except (MSDynamics365CrmAuthenticationError, MSDynamics365CrmUnauthorizedError) as exc:
             LOGGER.error(
@@ -430,15 +457,34 @@ class BaseStream(ABC):
     # drowning out genuine gaps (e.g. the Integer/BigInt one) in noise.
     _ODATA_PROTOCOL_ENVELOPE_KEYS = frozenset(['odata_etag', 'odata_type'])
 
+    # Used by _infer_schema_for_sample_value() when a self-healed field's
+    # sampled value is `None` (nothing to infer from) or an unrecognized
+    # type. Validates against any JSON value under strict JSON Schema
+    # (confirmed: a plain validator accepts every primitive/object/array/
+    # null against this), and singer.Transformer passes a value through
+    # unchanged rather than coercing it -- unlike a guessed nullable
+    # string, which a later non-string value for the same field would
+    # violate (a plain validator rejects e.g. a number against
+    # `{'type': ['null', 'string']}`).
+    _UNKNOWN_TYPE_SCHEMA = {
+        'anyOf': [
+            {'type': 'array', 'items': {}},
+            {'type': 'object'},
+            {},
+            {'type': 'null'},
+        ]
+    }
+
     @staticmethod
     def _infer_schema_for_sample_value(value: Any) -> Dict:
         """Infers a JSON schema for a self-healed field from its live
-        sampled value, instead of always assuming a string
+        sampled value, instead of always assuming a string.
 
         `dict`/`list` get an unconstrained nested schema so Transformer
         passes their contents through as-is; `list` still needs an (empty)
-        `items` schema, or Transformer raises a KeyError. Falls back to a
-        nullable string when `value` is `None` or an unhandled type.
+        `items` schema, or Transformer raises a KeyError. Falls back to
+        `_UNKNOWN_TYPE_SCHEMA` when `value` is `None` or an unhandled type,
+        rather than guessing a nullable string.
         """
         if isinstance(value, bool):
             return {'type': ['null', 'boolean']}
@@ -446,11 +492,13 @@ class BaseStream(ABC):
             return {'type': ['null', 'integer']}
         if isinstance(value, float):
             return {'type': ['null', 'number']}
+        if isinstance(value, str):
+            return {'type': ['null', 'string']}
         if isinstance(value, dict):
             return {'type': ['null', 'object']}
         if isinstance(value, list):
             return {'type': ['null', 'array'], 'items': {}}
-        return {'type': ['null', 'string']}
+        return BaseStream._UNKNOWN_TYPE_SCHEMA
 
     def add_missing_schema_fields_from_sample(self) -> Optional[Set[str]]:
         """Adds any field seen in the live sample (captured by

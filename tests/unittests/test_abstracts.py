@@ -1,8 +1,11 @@
 import unittest
 from unittest.mock import MagicMock, patch, call
 import requests
+import jsonschema
 from singer import Transformer
-from tap_ms_dynamics_365_crm.streams.abstracts import BaseStream, IncrementalStream, FullTableStream
+from tap_ms_dynamics_365_crm.streams.abstracts import (
+    BaseStream, IncrementalStream, FullTableStream, SELF_HEAL_SAMPLE_SIZE,
+)
 from tap_ms_dynamics_365_crm.client import AUTH_METHOD_AUTHORIZATION_CODE, AUTH_METHOD_CLIENT_CREDENTIALS
 from tap_ms_dynamics_365_crm.exceptions import (
     MSDynamics365CrmAuthenticationError,
@@ -47,12 +50,12 @@ class TestBaseStreamCheckAccess(unittest.TestCase):
         client.make_request.assert_called_once_with(
             method='GET',
             endpoint="https://org.api.crm.dynamics.com/api/data/v9.2/competitors",
-            params={'$top': 1},
+            params={'$top': SELF_HEAL_SAMPLE_SIZE},
             headers={'Prefer': 'odata.include-annotations="*"'},
         )
 
     def test_check_access_captures_live_sample_keys_from_response(self):
-        """check_access() samples the same single-record response it already
+        """check_access() samples the multi-row response it already
         requests for access verification, so add_missing_schema_fields_from_sample()
         can later compare it against the discovered schema, and infer a
         schema for any gap from the sampled value (`live_sample_record`)."""
@@ -73,6 +76,44 @@ class TestBaseStreamCheckAccess(unittest.TestCase):
             stream.live_sample_record,
             {"name": "Acme", "aug_bezoekfrequentie_odata_community_display_v1_formatted_value": "3"},
         )
+
+    def test_check_access_merges_keys_across_every_sampled_row(self):
+        """A field entirely absent from the first row (not just null, but
+        missing the key altogether) must still be captured if a later
+        sampled row has it -- the gap this fixes: self-heal previously only
+        ever saw `records[0]`, so a field null/absent on that one row was
+        permanently invisible even if populated elsewhere in the table."""
+        stream, client = self._make_stream()
+        client.make_request.return_value = {
+            "value": [
+                {"name": "Acme"},
+                {"name": "Globex", "surprise_field": "only on row 2"},
+            ]
+        }
+
+        self.assertTrue(stream.check_access())
+        self.assertEqual(stream.live_sample_keys, {"name", "surprise_field"})
+        self.assertEqual(
+            stream.live_sample_record,
+            {"name": "Acme", "surprise_field": "only on row 2"},
+        )
+
+    def test_check_access_prefers_first_non_null_value_across_sample(self):
+        """A field that's null on an earlier sampled row but has a real
+        value on a later one gets that real value, not `None` -- so
+        add_missing_schema_fields_from_sample()'s type inference isn't
+        defeated by an unlucky null on the first row."""
+        stream, client = self._make_stream()
+        client.make_request.return_value = {
+            "value": [
+                {"surprise_int": None},
+                {"surprise_int": 42},
+                {"surprise_int": 7},
+            ]
+        }
+
+        self.assertTrue(stream.check_access())
+        self.assertEqual(stream.live_sample_record["surprise_int"], 42)
 
     def test_check_access_leaves_live_sample_keys_empty_when_no_records(self):
         """An empty result set (e.g. a table with no rows yet) leaves
@@ -321,6 +362,9 @@ class TestAddMissingSchemaFieldsFromSample(unittest.TestCase):
         stream.live_sample_keys = {
             'name', 'aug_bezoekfrequentie_odata_community_display_v1_formatted_value',
         }
+        stream.live_sample_record = {
+            'aug_bezoekfrequentie_odata_community_display_v1_formatted_value': '3',
+        }
 
         added = stream.add_missing_schema_fields_from_sample()
 
@@ -471,13 +515,15 @@ class TestAddMissingSchemaFieldsFromSample(unittest.TestCase):
         self.assertEqual(properties['surprise_array'], {'type': ['null', 'array'], 'items': {}})
         self.assertEqual(properties['surprise_string'], {'type': ['null', 'string']})
         # A null sample value carries no type information, so it falls
-        # back to the previous, safe nullable-string default.
-        self.assertEqual(properties['surprise_null'], {'type': ['null', 'string']})
+        # back to the unconstrained unknown-type schema instead of
+        # guessing a nullable string.
+        self.assertEqual(properties['surprise_null'], BaseStream._UNKNOWN_TYPE_SCHEMA)
 
-    def test_infers_schema_defaults_to_string_when_value_not_sampled(self):
+    def test_infers_schema_defaults_to_unknown_type_when_value_not_sampled(self):
         """When `live_sample_record` has no entry for a missing field (e.g.
         a caller that only set `live_sample_keys` directly), the fallback
-        remains the previous, safe nullable-string default."""
+        remains the unconstrained unknown-type schema, not a guessed
+        nullable string."""
         stream = self._make_stream()
         stream.schema = {'properties': {}}
         stream.live_sample_keys = {'surprise_field'}
@@ -485,7 +531,7 @@ class TestAddMissingSchemaFieldsFromSample(unittest.TestCase):
         stream.add_missing_schema_fields_from_sample()
 
         self.assertEqual(
-            stream.schema['properties']['surprise_field'], {'type': ['null', 'string']}
+            stream.schema['properties']['surprise_field'], BaseStream._UNKNOWN_TYPE_SCHEMA
         )
 
     def test_self_healed_numeric_and_object_fields_survive_transformation(self):
@@ -564,10 +610,41 @@ class TestInferSchemaForSampleValue(unittest.TestCase):
             {'type': ['null', 'array'], 'items': {}},
         )
 
-    def test_none_falls_back_to_string(self):
+    def test_none_falls_back_to_unknown_type_schema(self):
+        """A `None` sample carries no type information at all -- unlike a
+        guessed nullable string, which a later non-string value for the
+        same field would violate, the unconstrained unknown-type schema
+        accepts whatever value eventually shows up."""
         self.assertEqual(
-            BaseStream._infer_schema_for_sample_value(None), {'type': ['null', 'string']}
+            BaseStream._infer_schema_for_sample_value(None), BaseStream._UNKNOWN_TYPE_SCHEMA
         )
+
+    def test_unknown_type_schema_validates_any_value_under_strict_jsonschema(self):
+        """Regression test for the schema-contract bug this fixes: a plain
+        JSON Schema validator rejects a non-string value (e.g. an int)
+        against a guessed `{'type': ['null', 'string']}`, but every JSON
+        value type validates against `_UNKNOWN_TYPE_SCHEMA`."""
+        schema = {
+            'type': 'object',
+            'properties': {'surprise': BaseStream._UNKNOWN_TYPE_SCHEMA},
+        }
+        for value in (42, 3.14, True, 'hello', {'a': 1}, [1, 2], None):
+            with self.subTest(value=value):
+                jsonschema.validate({'surprise': value}, schema)
+
+    def test_unknown_type_schema_passes_values_through_transformer_unchanged(self):
+        """singer.Transformer must not coerce a value against
+        `_UNKNOWN_TYPE_SCHEMA` the way it would against a guessed
+        nullable-string schema (e.g. stringifying an int)."""
+        schema = {
+            'type': 'object',
+            'properties': {'surprise': BaseStream._UNKNOWN_TYPE_SCHEMA},
+        }
+        with Transformer() as transformer:
+            for value in (42, 3.14, True, 'hello', {'a': 1}, [1, 2], None):
+                with self.subTest(value=value):
+                    transformed = transformer.transform({'surprise': value}, schema)
+                    self.assertEqual(transformed['surprise'], value)
 
 
 
