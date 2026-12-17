@@ -228,6 +228,130 @@ class TestGetStreamsAccessFiltering(unittest.TestCase):
         with self.assertRaises(MSDynamics365CrmForbiddenError):
             get_streams(client, create_schema=True)
 
+    @patch.object(BaseStream, 'check_access', autospec=True)
+    @patch('tap_ms_dynamics_365_crm.streams.streams.build_entity_metadata')
+    @patch('tap_ms_dynamics_365_crm.streams.streams.flatten_entity_attributes')
+    def test_streams_with_no_live_sample_logged_as_one_summary(
+        self, mock_flatten, mock_build_entity_metadata, mock_check_access
+    ):
+        """Streams that were accessible but had no live record to sample
+        (e.g. empty tables, so live_sample_keys stays empty) are collected
+        and logged as a single end-of-discovery summary, the same pattern
+        used for inaccessible streams -- not one log line per stream."""
+        mock_build_entity_metadata.return_value = [
+            self._entity('emptytable1'),
+            self._entity('emptytable2'),
+            self._entity('account'),
+        ]
+        mock_flatten.return_value = {'modifiedon': {'type': 'Edm.DateTimeOffset'}}
+
+        def fake_check_access(stream_self):
+            if stream_self.tap_stream_id == 'account':
+                stream_self.live_sample_keys = {'modifiedon'}
+            # emptytable1/emptytable2 leave live_sample_keys at its empty default.
+            return True
+
+        mock_check_access.side_effect = fake_check_access
+
+        client = MagicMock()
+        client.max_pagesize = 5000
+        client.config = {}
+        client.auth_method = AUTH_METHOD_AUTHORIZATION_CODE
+
+        with self.assertLogs('root', level='INFO') as log:
+            streams = get_streams(client, create_schema=True)
+
+        self.assertIn('emptytable1', streams)
+        self.assertIn('emptytable2', streams)
+        self.assertIn('account', streams)
+        summary_logs = [
+            msg for msg in log.output if 'emptytable1' in msg and 'emptytable2' in msg
+        ]
+        self.assertEqual(
+            len(summary_logs), 1,
+            "Expected exactly one summary log line naming all unvalidated streams",
+        )
+        self.assertNotIn('account', summary_logs[0])
+
+
+        """Access checks for many streams now run on a bounded thread pool
+        (see DISCOVERY_ACCESS_CHECK_WORKERS), but the resulting catalog must
+        still be built in the same order entities were discovered in,
+        regardless of which check happened to finish first."""
+        entity_names = [f"entity_{i}" for i in range(12)]
+        mock_build_entity_metadata.return_value = [self._entity(name) for name in entity_names]
+        mock_flatten.return_value = {'modifiedon': {'type': 'Edm.DateTimeOffset'}}
+        mock_check_access.return_value = True
+
+        client = MagicMock()
+        client.max_pagesize = 5000
+        client.config = {}
+        client.auth_method = AUTH_METHOD_AUTHORIZATION_CODE
+
+        streams = get_streams(client, create_schema=True)
+
+        self.assertEqual(list(streams.keys()), entity_names)
+
+    @patch.object(BaseStream, 'check_access', autospec=True)
+    @patch('tap_ms_dynamics_365_crm.streams.streams.build_entity_metadata')
+    @patch('tap_ms_dynamics_365_crm.streams.streams.flatten_entity_attributes')
+    def test_live_sample_field_missing_from_schema_is_added_automatically(
+        self, mock_flatten, mock_build_entity_metadata, mock_check_access
+    ):
+        """End-to-end: a field check_access() sampled live but that isn't in
+        the schema built from the static AttributeType mapping (e.g. a
+        Dataverse type we don't yet map to a formatted-value annotation)
+        ends up in the final catalog schema instead of being silently
+        dropped -- the self-healing behavior this feature exists for."""
+        mock_build_entity_metadata.return_value = [self._entity('account')]
+        mock_flatten.return_value = {'modifiedon': {'type': 'Edm.DateTimeOffset'}}
+
+        def fake_check_access(stream_self):
+            stream_self.live_sample_keys = {
+                'modifiedon', 'some_new_type_odata_community_display_v1_formatted_value',
+            }
+            return True
+
+        mock_check_access.side_effect = fake_check_access
+
+        client = MagicMock()
+        client.max_pagesize = 5000
+        client.config = {}
+        client.auth_method = AUTH_METHOD_AUTHORIZATION_CODE
+
+        streams = get_streams(client, create_schema=True)
+
+        self.assertIn(
+            'some_new_type_odata_community_display_v1_formatted_value',
+            streams['account'].schema['properties'],
+        )
+
+    @patch.object(BaseStream, 'check_access', autospec=True)
+    @patch('tap_ms_dynamics_365_crm.streams.streams.build_entity_metadata')
+    @patch('tap_ms_dynamics_365_crm.streams.streams.flatten_entity_attributes')
+    def test_credentials_failure_in_one_stream_still_aborts_discovery(
+        self, mock_flatten, mock_build_entity_metadata, mock_check_access
+    ):
+        """A credentials/authentication failure must still fail discovery
+        loudly (not be swallowed) even though access checks now run on a
+        thread pool instead of one at a time."""
+        from tap_ms_dynamics_365_crm.exceptions import MSDynamics365CrmAuthenticationError
+
+        mock_build_entity_metadata.return_value = [
+            self._entity('account'), self._entity('contact'),
+        ]
+        mock_flatten.return_value = {'modifiedon': {'type': 'Edm.DateTimeOffset'}}
+        mock_check_access.side_effect = MSDynamics365CrmAuthenticationError("invalid credentials")
+
+        client = MagicMock()
+        client.max_pagesize = 5000
+        client.config = {}
+        client.auth_method = AUTH_METHOD_AUTHORIZATION_CODE
+
+        with self.assertRaises(MSDynamics365CrmAuthenticationError):
+            get_streams(client, create_schema=True)
+
+
     @patch.object(BaseStream, 'check_access', autospec=True, return_value=True)
     @patch('tap_ms_dynamics_365_crm.streams.streams.build_entity_metadata')
     @patch('tap_ms_dynamics_365_crm.streams.streams.flatten_entity_attributes')
@@ -309,6 +433,62 @@ class TestGetStreamsAccessFiltering(unittest.TestCase):
 
         self.assertNotIn('componentversion', streams)
         self.assertIn('account', streams)
+
+    @patch('tap_ms_dynamics_365_crm.streams.streams.build_entity_metadata')
+    @patch('tap_ms_dynamics_365_crm.streams.streams.flatten_entity_attributes')
+    def test_blob_attribute_types_are_recorded_as_ignored_fields(
+        self, mock_flatten, mock_build_entity_metadata
+    ):
+        """Image columns (resolved via AttributeTypes, see
+        BLOB_ATTRIBUTE_TYPES) are recorded on the stream as `ignored_fields`
+        -- regardless of whether they were even present in the flattened
+        $metadata attributes -- so add_missing_schema_fields_from_sample()
+        knows never to resurrect them from a live sample. File columns are
+        NOT recorded: Dataverse returns only a small file-ID GUID for them
+        on an ordinary retrieve, never binary content, so they stay a
+        normal, safe-to-sync scalar."""
+        entity = self._entity('account')
+        entity['AttributeTypes'] = {
+            'entityimage': 'Image',
+            'msdyn_filecontent': 'File',
+            'new_priority': 'Picklist',
+        }
+        mock_build_entity_metadata.return_value = [entity]
+        mock_flatten.return_value = {'modifiedon': {'type': 'Edm.DateTimeOffset'}}
+
+        client = MagicMock()
+        client.max_pagesize = 5000
+        client.config = {}
+        with patch.object(BaseStream, 'check_access', autospec=True, return_value=True):
+            streams = get_streams(client, create_schema=True)
+
+        self.assertEqual(streams['account'].ignored_fields, {'entityimage'})
+
+    @patch('tap_ms_dynamics_365_crm.streams.streams.build_entity_metadata')
+    @patch('tap_ms_dynamics_365_crm.streams.streams.flatten_entity_attributes')
+    def test_edm_binary_properties_are_also_recorded_as_ignored_fields(
+        self, mock_flatten, mock_build_entity_metadata
+    ):
+        """build_schema() also omits Edm.Binary-declared properties (see
+        IGNORED_TYPES) independently of BLOB_ATTRIBUTE_TYPES/AttributeTypes.
+        That exclusion must be mirrored into `ignored_fields` too, or a live
+        sample returning the field's content would resurrect it as a
+        generic string via add_missing_schema_fields_from_sample(), undoing
+        the Edm.Binary exclusion."""
+        entity = self._entity('account')
+        mock_build_entity_metadata.return_value = [entity]
+        mock_flatten.return_value = {
+            'documentbody': {'type': 'Edm.Binary'},
+            'modifiedon': {'type': 'Edm.DateTimeOffset'},
+        }
+
+        client = MagicMock()
+        client.max_pagesize = 5000
+        client.config = {}
+        with patch.object(BaseStream, 'check_access', autospec=True, return_value=True):
+            streams = get_streams(client, create_schema=True)
+
+        self.assertEqual(streams['account'].ignored_fields, {'documentbody'})
 
 
 class TestCallEntityDefinitions(unittest.TestCase):
@@ -521,14 +701,17 @@ class TestBuildEntityMetadata(unittest.TestCase):
     def test_resolves_multiselect_picklist_reported_as_virtual_attribute_type(
         self, mock_call_entity_definitions, mock_transform_metadata_xml
     ):
-        """Dataverse reports multi-select choice columns with
-        `AttributeType: "Virtual"` rather than `"MultiSelectPicklist"` (see
+        """Dataverse reports multi-select choice, image, and file columns
+        with `AttributeType: "Virtual"` rather than their real semantic type
+        (see
         https://learn.microsoft.com/en-us/power-apps/developer/data-platform/entity-attribute-metadata).
         build_entity_metadata() must resolve the real type via
-        `AttributeTypeName.Value` so these columns still match
+        `AttributeTypeName.Value` so multi-select columns still match
         FORMATTED_VALUE_ATTRIBUTE_TYPES and get their formatted-value
-        annotation during discovery, using the actual nested shape Dataverse
-        returns for AttributeTypeName."""
+        annotation during discovery, and so image/file columns resolve to
+        their real semantic type (only 'Image' is a BLOB_ATTRIBUTE_TYPES
+        member -- see that constant for why 'File' isn't), using the
+        actual nested shape Dataverse returns for AttributeTypeName."""
         mock_call_entity_definitions.return_value = [
             {
                 "LogicalName": "account", "EntitySetName": "accounts",
@@ -542,6 +725,11 @@ class TestBuildEntityMetadata(unittest.TestCase):
                         "LogicalName": "entityimage",
                         "AttributeType": "Virtual",
                         "AttributeTypeName": {"Value": "ImageType"},
+                    },
+                    {
+                        "LogicalName": "msdyn_filecontent",
+                        "AttributeType": "Virtual",
+                        "AttributeTypeName": {"Value": "FileType"},
                     },
                     {
                         "LogicalName": "new_priority",
@@ -559,9 +747,38 @@ class TestBuildEntityMetadata(unittest.TestCase):
 
         self.assertEqual(results[0]["AttributeTypes"], {
             "preferredcontactmethods": "MultiSelectPicklist",
-            "entityimage": "Virtual",
+            "entityimage": "Image",
+            "msdyn_filecontent": "File",
             "new_priority": "Picklist",
         })
+
+    @patch('tap_ms_dynamics_365_crm.streams.streams.transform_metadata_xml')
+    @patch('tap_ms_dynamics_365_crm.streams.streams.call_entity_definitions')
+    def test_unresolvable_virtual_attribute_type_name_stays_virtual(
+        self, mock_call_entity_definitions, mock_transform_metadata_xml
+    ):
+        """A 'Virtual'-reported column whose AttributeTypeName.Value isn't
+        one of the known resolutions (multi-select/image/file) is left as
+        the generic 'Virtual' type, rather than raising or guessing."""
+        mock_call_entity_definitions.return_value = [
+            {
+                "LogicalName": "account", "EntitySetName": "accounts",
+                "Attributes": [
+                    {
+                        "LogicalName": "somefuturecolumn",
+                        "AttributeType": "Virtual",
+                        "AttributeTypeName": {"Value": "SomeFutureType"},
+                    },
+                ],
+            },
+        ]
+        mock_transform_metadata_xml.return_value = {"account": {"Key": "accountid"}}
+
+        client = MagicMock()
+
+        results = list(build_entity_metadata(client))
+
+        self.assertEqual(results[0]["AttributeTypes"], {"somefuturecolumn": "Virtual"})
 
     @patch('tap_ms_dynamics_365_crm.streams.streams.transform_metadata_xml')
     @patch('tap_ms_dynamics_365_crm.streams.streams.call_entity_definitions')
@@ -650,6 +867,27 @@ class TestBuildSchema(unittest.TestCase):
         schema = build_schema({'blob': {'type': 'Edm.Binary'}})
         self.assertNotIn('blob', schema['properties'])
 
+    def test_skips_image_blob_attribute_type(self):
+        """Image columns (e.g. entityimage) hold unbounded binary content
+        and are omitted from the schema the same way Edm.Binary is, even
+        though their declared Edm.* type (here Edm.String, as Dataverse
+        may report for such a column in `$metadata`) isn't itself in
+        IGNORED_TYPES -- see BLOB_ATTRIBUTE_TYPES."""
+        schema = build_schema({
+            'entityimage': {'type': 'Edm.String', 'attribute_type': 'Image'},
+        })
+        self.assertEqual(schema['properties'], {})
+
+    def test_keeps_file_attribute_type(self):
+        """File columns (e.g. msdyn_filecontent) are NOT omitted: Dataverse
+        returns only a small file-ID GUID for them on an ordinary retrieve,
+        never binary content, so they're a normal, safe-to-sync scalar --
+        see BLOB_ATTRIBUTE_TYPES for why 'File' isn't a member."""
+        schema = build_schema({
+            'msdyn_filecontent': {'type': 'Edm.String', 'attribute_type': 'File'},
+        })
+        self.assertIn('msdyn_filecontent', schema['properties'])
+
     def test_maps_date_type_with_format(self):
         schema = build_schema({'modifiedon': {'type': 'Edm.DateTimeOffset'}})
         self.assertEqual(schema['properties']['modifiedon']['type'], ['null', 'string'])
@@ -697,6 +935,42 @@ class TestBuildSchema(unittest.TestCase):
         self.assertNotIn('new_priority_microsoft_dynamics_crm_lookuplogicalname', properties)
         self.assertNotIn(
             'new_priority_microsoft_dynamics_crm_associatednavigationproperty', properties
+        )
+
+    def test_numeric_attribute_types_add_only_formatted_value_annotation(self):
+        """Integer, BigInt, Decimal, and Double attributes (e.g. whole
+        number, big int, decimal, and floating point columns) get the
+        formatted-value annotation like Picklist/Money/etc., but not the
+        lookup-identification ones."""
+        schema = build_schema({
+            'aug_bezoekfrequentie': {'type': 'Edm.Int32', 'attribute_type': 'Integer'},
+            'bignumber': {'type': 'Edm.Int64', 'attribute_type': 'BigInt'},
+            'amount': {'type': 'Edm.Decimal', 'attribute_type': 'Decimal'},
+            'ratio': {'type': 'Edm.Double', 'attribute_type': 'Double'},
+        })
+
+        properties = schema['properties']
+        for field in ('aug_bezoekfrequentie', 'bignumber', 'amount', 'ratio'):
+            self.assertIn(f'{field}_odata_community_display_v1_formatted_value', properties)
+            self.assertNotIn(f'{field}_microsoft_dynamics_crm_lookuplogicalname', properties)
+            self.assertNotIn(
+                f'{field}_microsoft_dynamics_crm_associatednavigationproperty', properties
+            )
+
+    def test_entityname_attribute_type_adds_only_formatted_value_annotation(self):
+        """EntityName attributes (e.g. activitytypecode, objecttypecode)
+        store a referenced table's logical name as plain text, not a record
+        reference, so they get the formatted-value annotation like Picklist/
+        Money/etc., but not the lookup-identification ones."""
+        schema = build_schema({
+            'activitytypecode': {'type': 'Edm.String', 'attribute_type': 'EntityName'}
+        })
+
+        properties = schema['properties']
+        self.assertIn('activitytypecode_odata_community_display_v1_formatted_value', properties)
+        self.assertNotIn('activitytypecode_microsoft_dynamics_crm_lookuplogicalname', properties)
+        self.assertNotIn(
+            'activitytypecode_microsoft_dynamics_crm_associatednavigationproperty', properties
         )
 
     def test_attribute_without_annotation_bearing_type_adds_no_annotations(self):
@@ -774,5 +1048,3 @@ class TestBuildSchema(unittest.TestCase):
 
             transformed_null = transformer.transform({'isdisabled': None}, schema)
             self.assertIsNone(transformed_null['isdisabled'])
-
-

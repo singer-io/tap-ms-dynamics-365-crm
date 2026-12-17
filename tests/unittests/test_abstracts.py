@@ -1,7 +1,11 @@
 import unittest
 from unittest.mock import MagicMock, patch, call
 import requests
-from tap_ms_dynamics_365_crm.streams.abstracts import BaseStream, IncrementalStream, FullTableStream
+import jsonschema
+from singer import Transformer
+from tap_ms_dynamics_365_crm.streams.abstracts import (
+    BaseStream, IncrementalStream, FullTableStream, SELF_HEAL_SAMPLE_SIZE,
+)
 from tap_ms_dynamics_365_crm.client import AUTH_METHOD_AUTHORIZATION_CODE, AUTH_METHOD_CLIENT_CREDENTIALS
 from tap_ms_dynamics_365_crm.exceptions import (
     MSDynamics365CrmAuthenticationError,
@@ -46,8 +50,126 @@ class TestBaseStreamCheckAccess(unittest.TestCase):
         client.make_request.assert_called_once_with(
             method='GET',
             endpoint="https://org.api.crm.dynamics.com/api/data/v9.2/competitors",
-            params={'$top': 1},
+            params={'$top': SELF_HEAL_SAMPLE_SIZE},
+            headers={'Prefer': 'odata.include-annotations="*"'},
         )
+
+    def test_check_access_captures_live_sample_keys_from_response(self):
+        """check_access() samples the multi-row response it already
+        requests for access verification, so add_missing_schema_fields_from_sample()
+        can later compare it against the discovered schema, and infer a
+        schema for any gap from the sampled value (`live_sample_record`)."""
+        stream, client = self._make_stream()
+        client.make_request.return_value = {
+            "value": [{
+                "name": "Acme",
+                "aug_bezoekfrequentie@OData.Community.Display.V1.FormattedValue": "3",
+            }]
+        }
+
+        self.assertTrue(stream.check_access())
+        self.assertEqual(
+            stream.live_sample_keys,
+            {"name", "aug_bezoekfrequentie_odata_community_display_v1_formatted_value"},
+        )
+        self.assertEqual(
+            stream.live_sample_record,
+            {"name": "Acme", "aug_bezoekfrequentie_odata_community_display_v1_formatted_value": "3"},
+        )
+
+    def test_check_access_merges_keys_across_every_sampled_row(self):
+        """A field entirely absent from the first row (not just null, but
+        missing the key altogether) must still be captured if a later
+        sampled row has it -- the gap this fixes: self-heal previously only
+        ever saw `records[0]`, so a field null/absent on that one row was
+        permanently invisible even if populated elsewhere in the table."""
+        stream, client = self._make_stream()
+        client.make_request.return_value = {
+            "value": [
+                {"name": "Acme"},
+                {"name": "Globex", "surprise_field": "only on row 2"},
+            ]
+        }
+
+        self.assertTrue(stream.check_access())
+        self.assertEqual(stream.live_sample_keys, {"name", "surprise_field"})
+        self.assertEqual(
+            stream.live_sample_record,
+            {"name": "Acme", "surprise_field": "only on row 2"},
+        )
+
+    def test_check_access_prefers_first_non_null_value_across_sample(self):
+        """A field that's null on an earlier sampled row but has a real
+        value on a later one gets that real value, not `None` -- so
+        add_missing_schema_fields_from_sample()'s type inference isn't
+        defeated by an unlucky null on the first row."""
+        stream, client = self._make_stream()
+        client.make_request.return_value = {
+            "value": [
+                {"surprise_int": None},
+                {"surprise_int": 42},
+                {"surprise_int": 7},
+            ]
+        }
+
+        self.assertTrue(stream.check_access())
+        self.assertEqual(stream.live_sample_record["surprise_int"], 42)
+
+    def test_check_access_halves_sample_size_and_retries_on_sandbox_message_size_exceeded(self):
+        """A 0x8004029b (SandboxMessageSizeExceeded) error on the wider
+        SELF_HEAL_SAMPLE_SIZE probe retries with a halved `$top` instead of
+        misclassifying the stream as inaccessible -- the probe is still
+        just checking access, not proof of a permission problem."""
+        stream, client = self._make_stream()
+        sandbox_error = MSDynamics365CrmBadRequestError(
+            "HTTP-error-code: 400, Error Code: 0x8004029b, "
+            "Error: SandboxMessageSizeExceeded"
+        )
+        client.make_request.side_effect = [
+            sandbox_error,
+            {"value": [{"name": "Acme"}]},
+        ]
+
+        self.assertTrue(stream.check_access())
+        self.assertEqual(client.make_request.call_count, 2)
+        retried_params = client.make_request.call_args_list[1][1]['params']
+        self.assertEqual(retried_params, {'$top': SELF_HEAL_SAMPLE_SIZE // 2})
+        self.assertEqual(stream.live_sample_record, {"name": "Acme"})
+
+    def test_check_access_reraises_sandbox_error_once_sample_size_floor_reached(self):
+        """Once the sample size can no longer be halved (MIN_PAGESIZE), a
+        persisting SandboxMessageSizeExceeded error is re-raised instead of
+        excluding the stream: this is an inconclusive response-size
+        problem, not proof the entity is inaccessible."""
+        stream, client = self._make_stream()
+        sandbox_error = MSDynamics365CrmBadRequestError(
+            "HTTP-error-code: 400, Error Code: 0x8004029b, "
+            "Error: SandboxMessageSizeExceeded"
+        )
+        client.make_request.side_effect = sandbox_error
+
+        with patch('tap_ms_dynamics_365_crm.streams.abstracts.LOGGER.error') as error:
+            with self.assertRaises(MSDynamics365CrmBadRequestError):
+                stream.check_access()
+
+        error.assert_called_once()
+        self.assertIn(
+            "even the smallest sample", error.call_args[0][0]
+        )
+        # Keeps retrying down to MIN_PAGESIZE=1 before giving up.
+        last_params = client.make_request.call_args_list[-1][1]['params']
+        self.assertEqual(last_params, {'$top': 1})
+
+    def test_check_access_leaves_live_sample_keys_empty_when_no_records(self):
+        """An empty result set (e.g. a table with no rows yet) leaves
+        live_sample_keys empty instead of raising -- there's simply nothing
+        to reconcile the schema against."""
+        stream, client = self._make_stream()
+        client.make_request.return_value = {"value": []}
+
+        self.assertTrue(stream.check_access())
+        self.assertEqual(stream.live_sample_keys, set())
+        self.assertEqual(stream.live_sample_record, {})
 
     def test_check_access_returns_false_on_forbidden(self):
         stream, client = self._make_stream(tap_stream_id="some_entity")
@@ -263,6 +385,314 @@ class TestBaseStreamCheckAccess(unittest.TestCase):
                 stream.check_access()
 
         warning.assert_not_called()
+
+
+class TestAddMissingSchemaFieldsFromSample(unittest.TestCase):
+    """Test BaseStream.add_missing_schema_fields_from_sample, which
+    self-heals the schema against fields a live record actually contains
+    but the static AttributeType-driven schema (build_schema()) didn't
+    produce -- the gap behind the Integer/BigInt/Decimal/Double ticket."""
+
+    def _make_stream(self):
+        client = MagicMock()
+        client.max_pagesize = 5000
+        client.config = {}
+        stream = ConcreteStream(client=client)
+        stream.tap_stream_id = "account"
+        return stream
+
+    def test_adds_field_present_in_sample_but_missing_from_schema(self):
+        stream = self._make_stream()
+        stream.schema = {'properties': {'name': {'type': ['null', 'string']}}}
+        stream.live_sample_keys = {
+            'name', 'aug_bezoekfrequentie_odata_community_display_v1_formatted_value',
+        }
+        stream.live_sample_record = {
+            'aug_bezoekfrequentie_odata_community_display_v1_formatted_value': '3',
+        }
+
+        added = stream.add_missing_schema_fields_from_sample()
+
+        self.assertEqual(
+            added, {'aug_bezoekfrequentie_odata_community_display_v1_formatted_value'}
+        )
+        self.assertEqual(
+            stream.schema['properties']['aug_bezoekfrequentie_odata_community_display_v1_formatted_value'],
+            {'type': ['null', 'string']},
+        )
+        # Existing properties are untouched.
+        self.assertEqual(stream.schema['properties']['name'], {'type': ['null', 'string']})
+
+    def test_returns_empty_set_and_does_not_log_when_nothing_missing(self):
+        stream = self._make_stream()
+        stream.schema = {'properties': {'name': {'type': ['null', 'string']}}}
+        stream.live_sample_keys = {'name'}
+
+        with patch('tap_ms_dynamics_365_crm.streams.abstracts.LOGGER.warning') as warning:
+            added = stream.add_missing_schema_fields_from_sample()
+
+        self.assertEqual(added, set())
+        warning.assert_not_called()
+
+    def test_logs_added_fields_with_stream_id_and_names(self):
+        stream = self._make_stream()
+        stream.schema = {'properties': {}}
+        stream.live_sample_keys = {'surprise_field'}
+
+        with patch('tap_ms_dynamics_365_crm.streams.abstracts.LOGGER.warning') as warning:
+            stream.add_missing_schema_fields_from_sample()
+
+        warning.assert_called_once_with(
+            "Stream: %s -- live response included field(s) not present in "
+            "the discovered schema; added automatically with a type "
+            "inferred from the sampled value so no data is silently "
+            "dropped or corrupted: %s",
+            "account", ['surprise_field'],
+        )
+
+    def test_no_live_sample_keys_returns_none_and_adds_nothing(self):
+        """A stream check_access() never sampled a record for (e.g. an
+        empty table) leaves the schema untouched and returns None -- the
+        caller (get_streams()) distinguishes this from "validated, nothing
+        missing" (which returns an empty set) to log a single end-of-run
+        summary instead of logging here per stream."""
+        stream = self._make_stream()
+        stream.schema = {'properties': {'name': {'type': ['null', 'string']}}}
+
+        with patch('tap_ms_dynamics_365_crm.streams.abstracts.LOGGER.warning') as warning, \
+             patch('tap_ms_dynamics_365_crm.streams.abstracts.LOGGER.info') as info:
+            added = stream.add_missing_schema_fields_from_sample()
+
+        self.assertIsNone(added)
+        self.assertEqual(list(stream.schema['properties'].keys()), ['name'])
+        warning.assert_not_called()
+        info.assert_not_called()
+
+    def test_ignores_odata_protocol_envelope_keys(self):
+        """'@odata.etag' (present on every Dataverse record) and
+        '@odata.type' normalize to real-looking field names but are OData
+        protocol artifacts, not Dataverse attributes -- they must never be
+        "discovered" as a missing schema field."""
+        stream = self._make_stream()
+        stream.schema = {'properties': {'name': {'type': ['null', 'string']}}}
+        stream.live_sample_keys = {'name', 'odata_etag', 'odata_type'}
+
+        with patch('tap_ms_dynamics_365_crm.streams.abstracts.LOGGER.warning') as warning:
+            added = stream.add_missing_schema_fields_from_sample()
+
+        self.assertEqual(added, set())
+        self.assertNotIn('odata_etag', stream.schema['properties'])
+        self.assertNotIn('odata_type', stream.schema['properties'])
+        warning.assert_not_called()
+
+    def test_ignores_odata_protocol_keys_while_still_adding_genuine_gaps(self):
+        """A genuine missing field is still added even when '@odata.etag'
+        is also present in the same sample."""
+        stream = self._make_stream()
+        stream.schema = {'properties': {'name': {'type': ['null', 'string']}}}
+        stream.live_sample_keys = {'name', 'odata_etag', 'surprise_field'}
+
+        added = stream.add_missing_schema_fields_from_sample()
+
+        self.assertEqual(added, {'surprise_field'})
+        self.assertIn('surprise_field', stream.schema['properties'])
+
+    def test_ignores_fields_in_ignored_fields(self):
+        """A field deliberately left out of the schema (e.g. an Image
+        blob column -- see streams.py:BLOB_ATTRIBUTE_TYPES) and recorded in
+        `ignored_fields` must never be resurrected just because a live
+        sample happens to return it."""
+        stream = self._make_stream()
+        stream.schema = {'properties': {'name': {'type': ['null', 'string']}}}
+        stream.ignored_fields = {'entityimage'}
+        stream.live_sample_keys = {'name', 'entityimage'}
+
+        with patch('tap_ms_dynamics_365_crm.streams.abstracts.LOGGER.warning') as warning:
+            added = stream.add_missing_schema_fields_from_sample()
+
+        self.assertEqual(added, set())
+        self.assertNotIn('entityimage', stream.schema['properties'])
+        warning.assert_not_called()
+
+    def test_ignores_ignored_fields_while_still_adding_genuine_gaps(self):
+        """A genuine missing field is still added even when an
+        `ignored_fields` entry is also present in the same sample."""
+        stream = self._make_stream()
+        stream.schema = {'properties': {'name': {'type': ['null', 'string']}}}
+        stream.ignored_fields = {'entityimage'}
+        stream.live_sample_keys = {'name', 'entityimage', 'surprise_field'}
+
+        added = stream.add_missing_schema_fields_from_sample()
+
+        self.assertEqual(added, {'surprise_field'})
+        self.assertIn('surprise_field', stream.schema['properties'])
+        self.assertNotIn('odata_etag', stream.schema['properties'])
+
+    def test_infers_schema_from_sampled_value_instead_of_defaulting_to_string(self):
+        """A self-healed field's schema is inferred from its actual sampled
+        value (`live_sample_record`, populated by check_access()) rather
+        than always being a generic string -- otherwise singer.Transformer
+        would corrupt a non-string value once synced (see
+        _infer_schema_for_sample_value())."""
+        stream = self._make_stream()
+        stream.schema = {'properties': {}}
+        stream.live_sample_keys = {
+            'surprise_int', 'surprise_float', 'surprise_bool', 'surprise_object',
+            'surprise_array', 'surprise_string', 'surprise_null',
+        }
+        stream.live_sample_record = {
+            'surprise_int': 42,
+            'surprise_float': 3.14,
+            'surprise_bool': True,
+            'surprise_object': {'a': 1},
+            'surprise_array': [1, 2],
+            'surprise_string': 'hello',
+            'surprise_null': None,
+        }
+
+        stream.add_missing_schema_fields_from_sample()
+
+        properties = stream.schema['properties']
+        self.assertEqual(properties['surprise_int'], {'type': ['null', 'integer']})
+        self.assertEqual(properties['surprise_float'], {'type': ['null', 'number']})
+        self.assertEqual(properties['surprise_bool'], {'type': ['null', 'boolean']})
+        self.assertEqual(properties['surprise_object'], {'type': ['null', 'object']})
+        self.assertEqual(properties['surprise_array'], {'type': ['null', 'array'], 'items': {}})
+        self.assertEqual(properties['surprise_string'], {'type': ['null', 'string']})
+        # A null sample value carries no type information, so it falls
+        # back to the unconstrained unknown-type schema instead of
+        # guessing a nullable string.
+        self.assertEqual(properties['surprise_null'], BaseStream._UNKNOWN_TYPE_SCHEMA)
+
+    def test_infers_schema_defaults_to_unknown_type_when_value_not_sampled(self):
+        """When `live_sample_record` has no entry for a missing field (e.g.
+        a caller that only set `live_sample_keys` directly), the fallback
+        remains the unconstrained unknown-type schema, not a guessed
+        nullable string."""
+        stream = self._make_stream()
+        stream.schema = {'properties': {}}
+        stream.live_sample_keys = {'surprise_field'}
+
+        stream.add_missing_schema_fields_from_sample()
+
+        self.assertEqual(
+            stream.schema['properties']['surprise_field'], BaseStream._UNKNOWN_TYPE_SCHEMA
+        )
+
+    def test_self_healed_numeric_and_object_fields_survive_transformation(self):
+        """End-to-end regression test for the data-corruption this fixes:
+        previously, every self-healed field got a nullable-string schema,
+        so singer.Transformer stringified a sampled integer (42 -> '42')
+        and a sampled nested object (-> its Python repr string), silently
+        losing their real type/structure once synced."""
+        stream = self._make_stream()
+        stream.schema = {'properties': {}}
+        stream.live_sample_keys = {'surprise_int', 'surprise_object'}
+        stream.live_sample_record = {
+            'surprise_int': 42,
+            'surprise_object': {'nested': 'value'},
+        }
+
+        stream.add_missing_schema_fields_from_sample()
+
+        full_schema = {'type': 'object', 'properties': stream.schema['properties']}
+        with Transformer() as transformer:
+            transformed = transformer.transform(
+                {'surprise_int': 42, 'surprise_object': {'nested': 'value'}}, full_schema,
+            )
+
+        self.assertEqual(transformed['surprise_int'], 42)
+        self.assertEqual(transformed['surprise_object'], {'nested': 'value'})
+
+
+class TestInferSchemaForSampleValue(unittest.TestCase):
+    """Test BaseStream._infer_schema_for_sample_value, the type-inference
+    helper add_missing_schema_fields_from_sample() uses so a self-healed
+    field's schema matches its actual sampled value instead of always
+    being a generic (and, for non-string values, data-corrupting) string."""
+
+    def test_bool_infers_boolean(self):
+        self.assertEqual(
+            BaseStream._infer_schema_for_sample_value(True), {'type': ['null', 'boolean']}
+        )
+        self.assertEqual(
+            BaseStream._infer_schema_for_sample_value(False), {'type': ['null', 'boolean']}
+        )
+
+    def test_int_infers_integer(self):
+        self.assertEqual(
+            BaseStream._infer_schema_for_sample_value(42), {'type': ['null', 'integer']}
+        )
+
+    def test_bool_checked_before_int_since_bool_is_an_int_subclass(self):
+        """`isinstance(True, int)` is True in Python, so bool must be
+        checked first or every boolean sample would be misinferred as an
+        integer."""
+        self.assertNotEqual(
+            BaseStream._infer_schema_for_sample_value(True), {'type': ['null', 'integer']}
+        )
+
+    def test_float_infers_number(self):
+        self.assertEqual(
+            BaseStream._infer_schema_for_sample_value(3.14), {'type': ['null', 'number']}
+        )
+
+    def test_str_infers_string(self):
+        self.assertEqual(
+            BaseStream._infer_schema_for_sample_value('hello'), {'type': ['null', 'string']}
+        )
+
+    def test_dict_infers_unconstrained_object(self):
+        self.assertEqual(
+            BaseStream._infer_schema_for_sample_value({'a': 1}), {'type': ['null', 'object']}
+        )
+
+    def test_list_infers_array_with_empty_items_schema(self):
+        """An `items` key is required: singer.Transformer raises a KeyError
+        on an array schema that omits it."""
+        self.assertEqual(
+            BaseStream._infer_schema_for_sample_value([1, 2]),
+            {'type': ['null', 'array'], 'items': {}},
+        )
+
+    def test_none_falls_back_to_unknown_type_schema(self):
+        """A `None` sample carries no type information at all -- unlike a
+        guessed nullable string, which a later non-string value for the
+        same field would violate, the unconstrained unknown-type schema
+        accepts whatever value eventually shows up."""
+        self.assertEqual(
+            BaseStream._infer_schema_for_sample_value(None), BaseStream._UNKNOWN_TYPE_SCHEMA
+        )
+
+    def test_unknown_type_schema_validates_any_value_under_strict_jsonschema(self):
+        """Regression test for the schema-contract bug this fixes: a plain
+        JSON Schema validator rejects a non-string value (e.g. an int)
+        against a guessed `{'type': ['null', 'string']}`, but every JSON
+        value type validates against `_UNKNOWN_TYPE_SCHEMA`."""
+        schema = {
+            'type': 'object',
+            'properties': {'surprise': BaseStream._UNKNOWN_TYPE_SCHEMA},
+        }
+        for value in (42, 3.14, True, 'hello', {'a': 1}, [1, 2], None):
+            with self.subTest(value=value):
+                jsonschema.validate({'surprise': value}, schema)
+
+    def test_unknown_type_schema_passes_values_through_transformer_unchanged(self):
+        """singer.Transformer must not coerce a value against
+        `_UNKNOWN_TYPE_SCHEMA` the way it would against a guessed
+        nullable-string schema (e.g. stringifying an int)."""
+        schema = {
+            'type': 'object',
+            'properties': {'surprise': BaseStream._UNKNOWN_TYPE_SCHEMA},
+        }
+        with Transformer() as transformer:
+            for value in (42, 3.14, True, 'hello', {'a': 1}, [1, 2], None):
+                with self.subTest(value=value):
+                    transformed = transformer.transform({'surprise': value}, schema)
+                    self.assertEqual(transformed['surprise'], value)
+
+
+
 
 class TestBaseStreamPagination(unittest.TestCase):
     """Test pagination behavior in BaseStream.get_records"""
