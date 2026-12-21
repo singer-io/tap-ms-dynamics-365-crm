@@ -64,6 +64,19 @@ SANDBOX_MESSAGE_SIZE_EXCEEDED_CODE = '0x8004029b'
 MALFORMED_REQUEST_URL_MESSAGE = 'the request url or body is invalid or malformed'
 MIN_PAGESIZE = 1
 
+# Upper bound on rows x schema properties requested in a single page.
+# Records requests don't send `$select`, so Dataverse returns every column
+# (plus, with ANNOTATIONS_PREFER, every annotation) regardless of field
+# selection, and `requests` buffers the whole page body in memory before
+# `response.json()` inflates it further. At a fixed 5000 rows a wide entity
+# (e.g. `account`: 519 columns, ~1000+ properties with annotations) yields a
+# first page of several hundred MB, enough to get the tap OOM-killed (exit
+# code -9) under a 1.5Gi container limit. Capping cells per page keeps that
+# memory roughly constant across entity widths while leaving narrow
+# entities (<= 100 properties) at the full 5000 rows. Overridable via the
+# `max_fields_per_page` config value; 0 or less disables the cap.
+MAX_FIELDS_PER_PAGE = 500_000
+
 
 
 class BaseStream(ABC):
@@ -123,14 +136,22 @@ class BaseStream(ABC):
 
         self.max_pagesize = self.client.max_pagesize if self.client else MAX_PAGESIZE
         configured_page_size = None
+        configured_max_fields_per_page = None
 
         if self.client and getattr(self.client, "config", None):
             configured_page_size = self.client.config.get("page_size")
+            configured_max_fields_per_page = self.client.config.get("max_fields_per_page")
 
         if configured_page_size is not None:
             self.page_size = int(configured_page_size)
 
         self.page_size = self.page_size if self.page_size <= self.max_pagesize else self.max_pagesize
+
+        self.max_fields_per_page = (
+            int(configured_max_fields_per_page)
+            if configured_max_fields_per_page is not None
+            else MAX_FIELDS_PER_PAGE
+        )
 
     def is_selected(self):
         if self.catalog:
@@ -166,6 +187,32 @@ class BaseStream(ABC):
         build_schema() adds to the schema) alongside the current page size.
         """
         return f'{ANNOTATIONS_PREFER},odata.maxpagesize={self.page_size}'
+
+    def cap_page_size_for_row_width(self) -> None:
+        """Lowers `page_size` so a page holds at most `max_fields_per_page`
+        rows x schema properties (see MAX_FIELDS_PER_PAGE). Never raises
+        `page_size`, so a smaller configured or already-halved size is kept.
+
+        Must run before the initial records request: Dataverse requires the
+        first page's size to be retained for the rest of the query.
+        """
+
+        field_count = len((self.schema or {}).get("properties") or {})
+        if self.max_fields_per_page <= 0 or not field_count:
+            return
+
+        width_cap = max(self.max_fields_per_page // field_count, MIN_PAGESIZE)
+        if width_cap < self.page_size:
+            LOGGER.info(
+                "Stream: %s has %d schema properties; lowering page size from "
+                "%d to %d to stay within %d fields per page.",
+                self.tap_stream_id,
+                field_count,
+                self.page_size,
+                width_cap,
+                self.max_fields_per_page,
+            )
+            self.page_size = width_cap
 
     def _request_with_pagesize_halving(self, endpoint: str, allow_resize: bool = True) -> Dict:
         """Performs a single records request, halving `page_size` and
@@ -652,6 +699,7 @@ class IncrementalStream(BaseStream):
             filter_value=bookmark_date,
             secondary_orderby_key=secondary_orderby_key
         )
+        self.cap_page_size_for_row_width()
         self.update_header(Prefer=self.build_prefer_header())
         self.url_endpoint = self.get_url_endpoint(parent_obj)
 
@@ -692,6 +740,7 @@ class FullTableStream(BaseStream):
     ) -> Dict:
         """Abstract implementation for `type: Fulltable` stream."""
         self.url_endpoint = self.get_url_endpoint(parent_obj)
+        self.cap_page_size_for_row_width()
         self.update_header(Prefer=self.build_prefer_header())
 
         with metrics.record_counter(self.tap_stream_id) as counter:
