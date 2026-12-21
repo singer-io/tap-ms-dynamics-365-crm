@@ -1,5 +1,7 @@
 import singer
 
+from concurrent.futures import ThreadPoolExecutor
+
 from tap_ms_dynamics_365_crm.client import Client
 from tap_ms_dynamics_365_crm.field_naming import normalize_field_name
 from tap_ms_dynamics_365_crm.xml_transformer import (
@@ -13,6 +15,15 @@ from tap_ms_dynamics_365_crm.streams.abstracts import (
 from tap_ms_dynamics_365_crm.exceptions import MSDynamics365CrmForbiddenError
 
 LOGGER = singer.get_logger()
+
+# Number of streams whose access/schema-reconciliation check (check_access(),
+# see get_streams()) runs concurrently during discovery. Each check is still
+# a single request (now `$top=SELF_HEAL_SAMPLE_SIZE`, see abstracts.py, to
+# sample multiple rows for schema self-healing instead of just one), so a
+# small worker count is enough to cut discovery time for tenants with
+# hundreds of entities without sending bursts large enough -- or payloads
+# large enough -- to make Dataverse throttling (429s) worse.
+DISCOVERY_ACCESS_CHECK_WORKERS = 5
 
 # Virtual entities originating from Dynamics 365 Finance & Operations (ERP)
 # use the managed prefix 'mserp_'. Probing these tables without F&O service-to-service
@@ -77,6 +88,18 @@ LOOKUP_ATTRIBUTE_TYPES = frozenset([
 
 FORMATTED_VALUE_ATTRIBUTE_TYPES = LOOKUP_ATTRIBUTE_TYPES | frozenset([
     'Picklist', 'State', 'Status', 'MultiSelectPicklist', 'Money', 'DateTime', 'Boolean',
+    # Whole number, big int, decimal, and floating point columns also get a
+    # formatted (e.g. locale/precision-formatted) display value annotation
+    # (e.g. Duration/TimeZone/Language whole-number columns, and
+    # Decimal/Double/Money amounts), so they need the same synthesized
+    # formatted-value property as the other types above.
+    'Integer', 'BigInt', 'Decimal', 'Double',
+    # EntityName columns (e.g. activitytypecode, objecttypecode) store a
+    # referenced table's logical name as plain text, not a record
+    # reference, so -- unlike LOOKUP_ATTRIBUTE_TYPES -- they only get the
+    # formatted-value annotation, never the lookuplogicalname/
+    # associatednavigationproperty ones.
+    'EntityName',
 ])
 
 # Dataverse's older `AttributeType` enum reports some column kinds as the
@@ -86,10 +109,50 @@ FORMATTED_VALUE_ATTRIBUTE_TYPES = LOOKUP_ATTRIBUTE_TYPES | frozenset([
 # https://learn.microsoft.com/en-us/power-apps/developer/data-platform/entity-attribute-metadata
 # ("Don't be confused by the AttributeType property... Refer to the
 # AttributeTypeName property rather than the AttributeType property.").
-# Multi-select choice columns are the only 'Virtual'-reported type in
-# FORMATTED_VALUE_ATTRIBUTE_TYPES, so only that one needs resolving here.
 VIRTUAL_ATTRIBUTE_TYPE = 'Virtual'
 MULTISELECT_PICKLIST_ATTRIBUTE_TYPE_NAME = 'MultiSelectPicklistType'
+
+# File/Image columns (e.g. entityimage, msdyn_filecontent, msdyn_musicfile)
+# are also reported as the generic 'Virtual' AttributeType; their real type
+# is only resolvable via these AttributeTypeName.Value strings.
+IMAGE_ATTRIBUTE_TYPE_NAME = 'ImageType'
+FILE_ATTRIBUTE_TYPE_NAME = 'FileType'
+
+# Resolved `AttributeType` (post-_resolve_attribute_type()) values for the
+# other 'Virtual'-reported semantic types above.
+IMAGE_ATTRIBUTE_TYPE = 'Image'
+FILE_ATTRIBUTE_TYPE = 'File'
+
+# Maps each resolvable AttributeTypeName.Value seen under the generic
+# 'Virtual' AttributeType to its real semantic type.
+VIRTUAL_ATTRIBUTE_TYPE_NAME_RESOLUTIONS = {
+    MULTISELECT_PICKLIST_ATTRIBUTE_TYPE_NAME: 'MultiSelectPicklist',
+    IMAGE_ATTRIBUTE_TYPE_NAME: IMAGE_ATTRIBUTE_TYPE,
+    FILE_ATTRIBUTE_TYPE_NAME: FILE_ATTRIBUTE_TYPE,
+}
+
+# Image columns hold unbounded binary content (Dataverse returns a
+# thumbnail-sized image inline on an ordinary retrieve -- see
+# https://learn.microsoft.com/en-us/power-apps/developer/data-platform/image-column-data#:~:text=Return%20with%20Retrieve)
+# that -- like Edm.Binary (see IGNORED_TYPES above) -- isn't useful synced
+# as a base64 string: it can make individual rows huge enough to repeatedly
+# trip Dataverse's sandboxed response size limit (see
+# SANDBOX_MESSAGE_SIZE_EXCEEDED_CODE in abstracts.py), inflate memory/
+# network usage every single sync, and exceed most targets' column size
+# limits. Unlike Edm.Binary, these columns are usually never declared as a
+# `$metadata` CSDL property at all, so IGNORED_TYPES (which matches on the
+# CSDL Edm.* type) can't catch them -- they're only visible via their
+# resolved AttributeType, and would otherwise slip past discovery
+# entirely and get added back in by add_missing_schema_fields_from_sample()
+# once a live sample reveals them (see BaseStream.ignored_fields).
+#
+# File columns are deliberately NOT included here: per
+# https://learn.microsoft.com/en-us/power-apps/developer/data-platform/file-column-data#behavior-when-retrieving,
+# an ordinary retrieve returns only the file's identifier GUID, never its
+# binary content (that requires a separate chunked download call), so a
+# File column is just a small, safe scalar like any other and should stay
+# in the schema.
+BLOB_ATTRIBUTE_TYPES = frozenset([IMAGE_ATTRIBUTE_TYPE])
 
 REPLICATION_TO_STREAM_MAP = {
     'INCREMENTAL': IncrementalStream,
@@ -151,14 +214,14 @@ def call_entity_definitions(client: Client):
 
 def _resolve_attribute_type(attr: dict) -> str:
     """Resolves an attribute's real semantic type, correcting for Dataverse
-    reporting some types (e.g. multi-select choice columns) as the generic
-    'Virtual' `AttributeType` value. See VIRTUAL_ATTRIBUTE_TYPE above.
+    reporting some types (e.g. multi-select choice, image, and file
+    columns) as the generic 'Virtual' `AttributeType` value. See
+    VIRTUAL_ATTRIBUTE_TYPE above.
     """
     attribute_type = attr.get("AttributeType")
     if attribute_type == VIRTUAL_ATTRIBUTE_TYPE:
         type_name = (attr.get("AttributeTypeName") or {}).get("Value")
-        if type_name == MULTISELECT_PICKLIST_ATTRIBUTE_TYPE_NAME:
-            return "MultiSelectPicklist"
+        return VIRTUAL_ATTRIBUTE_TYPE_NAME_RESOLUTIONS.get(type_name, attribute_type)
     return attribute_type
 
 def build_entity_metadata(client: Client):
@@ -202,6 +265,24 @@ def build_entity_metadata(client: Client):
         }
         yield entity_metadata[entity_name]
 
+def _check_access_and_reconcile_schema(stream_obj) -> tuple:
+    """Runs in a worker thread (see get_streams()): verifies access, and if
+    accessible, self-heals the schema against the same live sampled record
+    (add_missing_schema_fields_from_sample()) so a field Dataverse actually
+    returns is never silently missing just because our static type mapping
+    doesn't recognize it yet.
+
+    Returns (accessible, could_validate_schema) -- could_validate_schema is
+    False when the stream was accessible but had no live record to sample
+    (e.g. an empty table), so the caller can summarize those separately from
+    streams that were actually checked.
+    """
+    accessible = stream_obj.check_access()
+    could_validate_schema = True
+    if accessible:
+        could_validate_schema = stream_obj.add_missing_schema_fields_from_sample() is not None
+    return accessible, could_validate_schema
+
 def get_streams(client: Client, create_schema: bool = True) -> dict:
     """Builds stream objects for all entities in MS Dynamics and returns a dict
     of stream_name: stream_obj.
@@ -214,7 +295,11 @@ def get_streams(client: Client, create_schema: bool = True) -> dict:
 
     STREAMS = {} # pylint: disable=invalid-name
     inaccessible_streams = []
+    unvalidated_streams = []
     replication_key = 'modifiedon'
+    # Streams whose schema is built and only need the (I/O-bound) access
+    # check -- run concurrently below instead of one at a time.
+    pending_access_check = []  # [(stream_name, stream_obj), ...], discovery order
 
     # dynamically build streams by iterating over entities and calling build_schema()
     for stream in build_entity_metadata(client):
@@ -250,6 +335,23 @@ def get_streams(client: Client, create_schema: bool = True) -> dict:
             stream_obj.replication_keys = [replication_key]
             stream_obj.valid_replication_keys = [replication_key]
 
+        # Fields the live sample mustn't resurrect even if Dataverse
+        # returns them: Image blob columns omitted by build_schema() above
+        # via BLOB_ATTRIBUTE_TYPES, and Edm.Binary-declared properties
+        # build_schema() omits via IGNORED_TYPES -- both need to be listed
+        # here too, or a live sample would resurrect them as a generic
+        # string via BaseStream.ignored_fields's self-heal exemption,
+        # undoing the exclusion.
+        stream_obj.ignored_fields = {
+            normalize_field_name(attr_name)
+            for attr_name, attribute_type in (stream.get('AttributeTypes') or {}).items()
+            if attribute_type in BLOB_ATTRIBUTE_TYPES
+        } | {
+            normalize_field_name(attr_name)
+            for attr_name, attr_props in attributes.items()
+            if attr_props.get('type') in IGNORED_TYPES
+        }
+
         if create_schema:
             # build schema and skip over any streams with no valid fields
             stream_obj.schema = build_schema(attributes)
@@ -262,15 +364,32 @@ def get_streams(client: Client, create_schema: bool = True) -> dict:
                     'type': ['null', 'string']
                 }
 
-            # verify the credentials can actually read this entity before
-            # adding it to the catalog
-            if not stream_obj.check_access():
-                inaccessible_streams.append(stream_name)
-                continue
+            # Access verification is deferred to the concurrent phase below.
+            pending_access_check.append((stream_name, stream_obj))
+            continue
         else:
             stream_obj.schema = {}
 
         STREAMS.update({stream_name: stream_obj})
+
+    if create_schema and pending_access_check:
+        with ThreadPoolExecutor(max_workers=DISCOVERY_ACCESS_CHECK_WORKERS) as executor:
+            # map() preserves input order in its results, so streams land in
+            # STREAMS in the same order as today even though the checks ran
+            # concurrently.
+            results = executor.map(
+                _check_access_and_reconcile_schema,
+                (stream_obj for _, stream_obj in pending_access_check),
+            )
+            for (stream_name, stream_obj), (accessible, could_validate_schema) in zip(
+                pending_access_check, results
+            ):
+                if accessible:
+                    STREAMS.update({stream_name: stream_obj})
+                    if not could_validate_schema:
+                        unvalidated_streams.append(stream_name)
+                else:
+                    inaccessible_streams.append(stream_name)
 
     if create_schema and not STREAMS and inaccessible_streams:
         raise MSDynamics365CrmForbiddenError(
@@ -282,6 +401,13 @@ def get_streams(client: Client, create_schema: bool = True) -> dict:
         LOGGER.warning(
             "Unauthorized streams excluded from catalog: %s",
             ", ".join(inaccessible_streams),
+        )
+
+    if create_schema and unvalidated_streams:
+        LOGGER.info(
+            "Streams with no live record available to validate the schema "
+            "against this run: %s",
+            ", ".join(unvalidated_streams),
         )
 
     return STREAMS
@@ -327,6 +453,12 @@ def build_schema(attributes: dict):
         if dyn_type in IGNORED_TYPES:
             # Backs large blobs (e.g. entityimage, document bodies); not
             # useful synced as base64 strings, so the property is omitted.
+            continue
+
+        if attr_props.get('attribute_type') in BLOB_ATTRIBUTE_TYPES:
+            # Image columns declared in $metadata CSDL under some other
+            # Edm.* type (so IGNORED_TYPES above doesn't catch them); see
+            # BLOB_ATTRIBUTE_TYPES for why they're omitted the same way.
             continue
 
         if dyn_type in MANAGED_PROPERTY_TYPES:

@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Iterator
+from typing import Any, Dict, Iterator, Optional, Set
 import requests
 from singer import (
     Transformer,
@@ -30,6 +30,17 @@ LOGGER = get_logger()
 # attributes with an annotation-bearing AttributeType. See
 # streams.py:FORMATTED_VALUE_ATTRIBUTE_TYPES/LOOKUP_ATTRIBUTE_TYPES.
 ANNOTATIONS_PREFER = 'odata.include-annotations="*"'
+
+# Number of rows check_access() samples (via `$top`) to seed
+# live_sample_record/live_sample_keys for add_missing_schema_fields_from_sample().
+# A single row can easily have a null value (or lack a key entirely) for a
+# field that's populated on other rows, so self-heal would both miss the
+# field and, even when present, wrongly infer it as a generic string from
+# a null. Sampling a small, bounded number of rows -- not a full page,
+# to keep this access-check request cheap -- gives self-heal many more
+# chances to observe a real value, at the cost of one still-small request
+# per stream during discovery.
+SELF_HEAL_SAMPLE_SIZE = 20
 
 # Dataverse error code for "SandboxMessageSizeExceeded": the requested page
 # of (now annotation-enlarged) records exceeded the sandboxed plug-in
@@ -90,6 +101,25 @@ class BaseStream(ABC):
         self.schema = {}
         self.headers = {'Accept': 'application/json'}
         self.bookmark_value = None
+
+        # Populated by check_access() from a live sampled record; used by
+        # add_missing_schema_fields_from_sample() to self-heal the schema
+        # against fields Dataverse actually returns but our static type
+        # mapping doesn't yet know should be in the schema.
+        self.live_sample_keys = set()
+
+        # Normalized name -> raw value for the same live sampled record
+        # (see check_access()), used by add_missing_schema_fields_from_sample()
+        # to infer a schema matching the field's actual value (see
+        # _infer_schema_for_sample_value()) instead of always assuming a
+        # string.
+        self.live_sample_record: Dict[str, Any] = {}
+
+        # Normalized names of fields deliberately left out of the schema
+        # (e.g. Image blob columns -- see streams.py:BLOB_ATTRIBUTE_TYPES)
+        # that add_missing_schema_fields_from_sample() must not resurrect
+        # just because a live sample happens to return them.
+        self.ignored_fields: Set[str] = set()
 
         self.max_pagesize = self.client.max_pagesize if self.client else MAX_PAGESIZE
         configured_page_size = None
@@ -283,8 +313,10 @@ class BaseStream(ABC):
     def check_access(self) -> bool:
         """
         Verifies that the credentials can read at least one record from this
-        stream's entity set. Returns False (and logs a warning, never raises)
-        only for a *definitive* response that this entity is not accessible:
+        stream's entity set, sampling up to SELF_HEAL_SAMPLE_SIZE rows (see
+        add_missing_schema_fields_from_sample()). Returns False (and logs a
+        warning, never raises) only for a *definitive* response that this
+        entity is not accessible:
          - 403 Forbidden: credentials lack access to the entity.
          - 400 Bad Request with a RetrieveMultiple permission denial.
          - 404/405/409/412/413/other non-retryable HTTP errors: the endpoint
@@ -295,27 +327,80 @@ class BaseStream(ABC):
         propagates, since silently excluding a stream for an unrelated
         programming error would hide real defects.
 
-        Credential/authentication failures (a failure to acquire or refresh
-        an access token, or a 401 from a live API call) are NOT treated as a
-        per-entity access problem: they mean the configured credentials are
-        invalid, expired, or have been revoked, so no further request can
-        succeed either. These are logged as an error and re-raised so the
-        whole discovery run fails loudly instead of silently excluding every
-        remaining entity one at a time.
-
-        Retryable transport/server failures (429, 5xx, timeouts, connection
-        errors) are also NOT treated as "inaccessible": the client's own
-        backoff already retries these internally, so reaching this method
-        means retries were exhausted without ever getting a conclusive
-        answer. Excluding the entity here would silently produce an
-        incomplete catalog that looks successful. These are logged as an
-        error and re-raised instead, so discovery fails visibly rather than
-        omitting a possibly-valid entity.
+        Credential/authentication failures (token refresh failure, or a 401
+        from a live call) and retryable transport/server failures (429,
+        5xx, timeouts, connection errors) are also NOT treated as
+        "inaccessible". Neither is a sample that's too wide for Dataverse's
+        sandboxed response size limit (0x8004029b): the probe retries with
+        a shrinking `$top` down to MIN_PAGESIZE (see SANDBOX_MESSAGE_SIZE_
+        EXCEEDED_CODE/_request_with_pagesize_halving()), and if even that
+        smallest sample still doesn't fit, the check is inconclusive, not
+        proof the entity is inaccessible -- so it's also re-raised instead
+        of excluding what may be a perfectly readable stream.
         """
         endpoint = self.get_url_endpoint()
 
         try:
-            self.client.make_request(method='GET', endpoint=endpoint, params={'$top': 1})
+            # Requesting annotations here (the same small-sample call used
+            # just to verify access) costs only a small request, and lets
+            # add_missing_schema_fields_from_sample() see every field
+            # Dataverse actually returns across several rows -- including
+            # any annotation our static AttributeType mapping doesn't know
+            # about yet -- not just whatever one row happens to contain.
+            #
+            # Each retry below halves sample_size, so the number of
+            # possible attempts is bounded by how many times
+            # SELF_HEAL_SAMPLE_SIZE can be halved before reaching
+            # MIN_PAGESIZE -- mirrors _request_with_pagesize_halving().
+            max_attempts = 1
+            sample_size = SELF_HEAL_SAMPLE_SIZE
+            size = sample_size
+            while size > MIN_PAGESIZE:
+                size = max(size // 2, MIN_PAGESIZE)
+                max_attempts += 1
+
+            for attempt in range(max_attempts):
+                try:
+                    response = self.client.make_request(
+                        method='GET', endpoint=endpoint, params={'$top': sample_size},
+                        headers={'Prefer': ANNOTATIONS_PREFER},
+                    )
+                    break
+                except MSDynamics365CrmBadRequestError as exc:
+                    if (
+                        SANDBOX_MESSAGE_SIZE_EXCEEDED_CODE not in str(exc).lower()
+                        or attempt == max_attempts - 1
+                    ):
+                        raise
+                    sample_size = max(sample_size // 2, MIN_PAGESIZE)
+                    LOGGER.warning(
+                        "Stream: %s access-check sample (%s) hit "
+                        "SandboxMessageSizeExceeded (%s); retrying with a "
+                        "smaller sample size: %d.",
+                        self.tap_stream_id,
+                        SELF_HEAL_SAMPLE_SIZE,
+                        SANDBOX_MESSAGE_SIZE_EXCEEDED_CODE,
+                        sample_size,
+                    )
+            records = response.get(self.data_key, []) if isinstance(response, dict) else []
+            if records:
+                live_sample_record: Dict[str, Any] = {}
+                for record in records:
+                    for key, value in record.items():
+                        normalized_key = normalize_field_name(key)
+                        # Keep the first non-null value seen for this field
+                        # across the sample, so a field that's null on an
+                        # earlier row but populated on a later one still
+                        # has a usable value for
+                        # _infer_schema_for_sample_value(). The key itself
+                        # is recorded the first time it's seen regardless,
+                        # so live_sample_keys reflects every field observed
+                        # anywhere in the sample, not just on one row.
+                        if normalized_key not in live_sample_record \
+                                or live_sample_record[normalized_key] is None:
+                            live_sample_record[normalized_key] = value
+                self.live_sample_record = live_sample_record
+                self.live_sample_keys = set(live_sample_record.keys())
             return True
         except (MSDynamics365CrmAuthenticationError, MSDynamics365CrmUnauthorizedError) as exc:
             LOGGER.error(
@@ -351,6 +436,20 @@ class BaseStream(ABC):
         except MSDynamics365CrmBadRequestError as exc:
             error_message = str(exc)
             error_message_lower = error_message.lower()
+
+            if SANDBOX_MESSAGE_SIZE_EXCEEDED_CODE in error_message_lower:
+                LOGGER.error(
+                    "Stream: %s access check could not be completed: even "
+                    "the smallest sample (%d row) exceeded Dataverse's "
+                    "sandboxed response size limit. This does NOT mean the "
+                    "entity is inaccessible -- the check was inconclusive. "
+                    "Error: '%s'",
+                    self.tap_stream_id,
+                    MIN_PAGESIZE,
+                    error_message,
+                )
+                raise
+
             if (
                 '0x80040265' in error_message_lower
                 and (
@@ -398,6 +497,94 @@ class BaseStream(ABC):
                 str(exc),
             )
             return False
+
+    # Pure OData protocol envelope keys. These normalize to a real-looking
+    # field name (e.g. '@odata.etag' -> 'odata_etag' via normalize_field_name())
+    # but are never actual Dataverse attributes -- Dataverse stamps
+    # '@odata.etag' on every record of every entity for optimistic
+    # concurrency, and some entities also carry '@odata.type'. Without
+    # excluding them, every single stream would "discover" these as a
+    # missing field on every run, adding a useless column everywhere and
+    # drowning out genuine gaps (e.g. the Integer/BigInt one) in noise.
+    _ODATA_PROTOCOL_ENVELOPE_KEYS = frozenset(['odata_etag', 'odata_type'])
+
+    # Used by _infer_schema_for_sample_value() when a self-healed field's
+    # sampled value is `None` (nothing to infer from) or an unrecognized
+    # type. Validates against any JSON value under strict JSON Schema
+    # (confirmed: a plain validator accepts every primitive/object/array/
+    # null against this), and singer.Transformer passes a value through
+    # unchanged rather than coercing it -- unlike a guessed nullable
+    # string, which a later non-string value for the same field would
+    # violate (a plain validator rejects e.g. a number against
+    # `{'type': ['null', 'string']}`).
+    _UNKNOWN_TYPE_SCHEMA = {
+        'anyOf': [
+            {'type': 'array', 'items': {}},
+            {'type': 'object'},
+            {},
+            {'type': 'null'},
+        ]
+    }
+
+    @staticmethod
+    def _infer_schema_for_sample_value(value: Any) -> Dict:
+        """Infers a JSON schema for a self-healed field from its live
+        sampled value, instead of always assuming a string.
+
+        `dict`/`list` get an unconstrained nested schema so Transformer
+        passes their contents through as-is; `list` still needs an (empty)
+        `items` schema, or Transformer raises a KeyError. Falls back to
+        `_UNKNOWN_TYPE_SCHEMA` when `value` is `None` or an unhandled type,
+        rather than guessing a nullable string.
+        """
+        if isinstance(value, bool):
+            return {'type': ['null', 'boolean']}
+        if isinstance(value, int):
+            return {'type': ['null', 'integer']}
+        if isinstance(value, float):
+            return {'type': ['null', 'number']}
+        if isinstance(value, str):
+            return {'type': ['null', 'string']}
+        if isinstance(value, dict):
+            return {'type': ['null', 'object']}
+        if isinstance(value, list):
+            return {'type': ['null', 'array'], 'items': {}}
+        return BaseStream._UNKNOWN_TYPE_SCHEMA
+
+    def add_missing_schema_fields_from_sample(self) -> Optional[Set[str]]:
+        """Adds any field seen in the live sample (captured by
+        check_access()) that's missing from the discovered schema, instead
+        of silently dropping it.
+
+        Fields in `self.ignored_fields` (e.g. Image blob columns) are
+        exempt: they were left out of the schema deliberately, so a live
+        sample returning them must not resurrect them here.
+        """
+        if not self.live_sample_keys:
+            return None
+
+        missing = (
+            self.live_sample_keys
+            - set(self.schema.get('properties', {}).keys())
+            - self._ODATA_PROTOCOL_ENVELOPE_KEYS
+            - self.ignored_fields
+        )
+        if not missing:
+            return missing
+
+        for field_name in missing:
+            self.schema['properties'][field_name] = self._infer_schema_for_sample_value(
+                self.live_sample_record.get(field_name)
+            )
+
+        LOGGER.warning(
+            "Stream: %s -- live response included field(s) not present in "
+            "the discovered schema; added automatically with a type "
+            "inferred from the sampled value so no data is silently "
+            "dropped or corrupted: %s",
+            self.tap_stream_id, sorted(missing),
+        )
+        return missing
 
 class IncrementalStream(BaseStream):
     """Base Class for Incremental Stream."""
