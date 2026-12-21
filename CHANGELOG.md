@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.4.0
+  * Sync now lowers the page size for wide entities so a page holds at most `max_fields_per_page` (default 500,000) rows × schema properties. [#17](https://github.com/singer-io/tap-ms-dynamics-365-crm/pull/17)
+
 ## 1.3.0
   * Fixed missing formatted-value fields for numeric and EntityName attributes. [#16](https://github.com/singer-io/tap-ms-dynamics-365-crm/pull/16)
   * Discovery now self-heals missing schema fields.
