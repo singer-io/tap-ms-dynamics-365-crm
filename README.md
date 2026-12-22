@@ -97,6 +97,7 @@ Some Dataverse entities can only be read with one auth mode. The tap skips them 
    - `user_agent` (string, optional): Process and email for API logging purposes. Example: `tap-ms-dynamics-365-crm <api_user_email@your_company.com>`
    - `request_timeout` (integer, `300`): Max time for which request should wait to get a response. Default request_timeout is 300 seconds.
     - `page_size` (integer, optional): Preferred OData page size. Default is `5000`, capped by `max_pagesize` when configured. Dataverse may return fewer rows; pagination follows `@odata.nextLink`.
+    - `max_fields_per_page` (integer, optional): Upper bound on rows × schema properties per page, to bound memory on wide entities. Default is `500000`; for each stream the page size is lowered to `max_fields_per_page // <number of schema properties>` when that is smaller (e.g. ~1000 properties → 500 rows). `0` or less disables the cap.
 
     Additional fields by auth method:
     - `authorization_code`:

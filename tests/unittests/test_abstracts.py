@@ -5,6 +5,7 @@ import jsonschema
 from singer import Transformer
 from tap_ms_dynamics_365_crm.streams.abstracts import (
     BaseStream, IncrementalStream, FullTableStream, SELF_HEAL_SAMPLE_SIZE,
+    MAX_FIELDS_PER_PAGE,
 )
 from tap_ms_dynamics_365_crm.client import AUTH_METHOD_AUTHORIZATION_CODE, AUTH_METHOD_CLIENT_CREDENTIALS
 from tap_ms_dynamics_365_crm.exceptions import (
@@ -1300,6 +1301,108 @@ class TestFullTableStreamSync(unittest.TestCase):
         mock_write_record.assert_called_once_with("competitor", record)
         mock_child.sync.assert_called_once_with(state={}, transformer=mock_transformer, parent_obj=record)
         self.assertEqual(result, 1)
+
+
+def _schema_with(field_count):
+    return {"properties": {f"field_{i}": {"type": ["null", "string"]} for i in range(field_count)}}
+
+
+class TestCapPageSizeForRowWidth(unittest.TestCase):
+    """Test BaseStream.cap_page_size_for_row_width and its use in sync()"""
+
+    def _make_stream(self, config=None, field_count=0, stream_cls=ConcreteStream):
+        client = MagicMock()
+        client.max_pagesize = 5000
+        client.config = config if config is not None else {}
+        client.base_url = "https://org.api.crm.dynamics.com/api/data/v9.2"
+        stream = stream_cls(client=client)
+        stream.tap_stream_id = "account"
+        stream.path = "accounts"
+        stream.schema = _schema_with(field_count)
+        return stream
+
+    def test_default_budget(self):
+        self.assertEqual(MAX_FIELDS_PER_PAGE, 500_000)
+
+    def test_caps_page_size_by_schema_width(self):
+        for field_count, expected in (
+            (50, 5000),       # narrow: cap (10000) above page size, unchanged
+            (100, 5000),      # cap exactly equals page size
+            (101, 4950),
+            (1000, 500),      # account-like width with annotations
+            (1300, 384),      # floor division
+            (600_000, 1),     # never below MIN_PAGESIZE
+        ):
+            with self.subTest(field_count=field_count):
+                stream = self._make_stream(field_count=field_count)
+                stream.cap_page_size_for_row_width()
+                self.assertEqual(stream.page_size, expected)
+
+    def test_never_raises_a_smaller_page_size(self):
+        stream = self._make_stream(config={"page_size": 100}, field_count=1000)
+        stream.cap_page_size_for_row_width()
+        self.assertEqual(stream.page_size, 100)
+
+    def test_config_overrides_budget(self):
+        stream = self._make_stream(config={"max_fields_per_page": "100000"}, field_count=1000)
+        stream.cap_page_size_for_row_width()
+        self.assertEqual(stream.page_size, 100)
+
+    def test_non_positive_budget_disables_cap(self):
+        for budget in (0, -1):
+            with self.subTest(budget=budget):
+                stream = self._make_stream(config={"max_fields_per_page": budget}, field_count=1000)
+                stream.cap_page_size_for_row_width()
+                self.assertEqual(stream.page_size, 5000)
+
+    def test_missing_or_empty_schema_is_a_noop(self):
+        for schema in ({}, {"properties": {}}, None):
+            with self.subTest(schema=schema):
+                stream = self._make_stream()
+                stream.schema = schema
+                stream.cap_page_size_for_row_width()
+                self.assertEqual(stream.page_size, 5000)
+
+    def test_logs_when_lowering(self):
+        stream = self._make_stream(field_count=1000)
+        with self.assertLogs(level="INFO") as logs:
+            stream.cap_page_size_for_row_width()
+        self.assertTrue(any("lowering page size from 5000 to 500" in line for line in logs.output))
+
+    def test_full_table_sync_requests_capped_page_size(self):
+        stream = self._make_stream(field_count=1000, stream_cls=FullTableStream)
+        sent_prefer = []
+
+        def fake_get_records():
+            sent_prefer.append(stream.headers["Prefer"])
+            return iter([])
+
+        with patch.object(stream, "get_records", side_effect=fake_get_records):
+            stream.sync(state={}, transformer=MagicMock())
+
+        self.assertEqual(sent_prefer, ['odata.include-annotations="*",odata.maxpagesize=500'])
+
+    @patch("tap_ms_dynamics_365_crm.streams.abstracts.write_bookmark")
+    @patch("tap_ms_dynamics_365_crm.streams.abstracts.get_bookmark")
+    def test_incremental_sync_requests_capped_page_size(self, mock_get_bookmark, mock_write_bookmark):
+        mock_get_bookmark.return_value = "2024-01-01T00:00:00Z"
+        mock_write_bookmark.return_value = {"bookmarks": {}}
+        stream = self._make_stream(
+            config={"start_date": "2024-01-01T00:00:00Z"},
+            field_count=1000,
+            stream_cls=IncrementalStream,
+        )
+        stream.replication_keys = ["modifiedon"]
+        sent_prefer = []
+
+        def fake_get_records():
+            sent_prefer.append(stream.headers["Prefer"])
+            return iter([])
+
+        with patch.object(stream, "get_records", side_effect=fake_get_records):
+            stream.sync(state={}, transformer=MagicMock())
+
+        self.assertEqual(sent_prefer, ['odata.include-annotations="*",odata.maxpagesize=500'])
 
 
 class TestParentBaseStream(unittest.TestCase):
