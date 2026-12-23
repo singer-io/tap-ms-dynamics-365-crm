@@ -810,6 +810,21 @@ class _RestartAsPlainLoad(Exception):
     """The checkpointed read can't be trusted; redo it as a plain full load."""
 
 
+def check_key_order(key_value: Any, previous: Optional[Tuple[int, ...]]) -> Tuple[int, ...]:
+    """Verifies a record key continues the strictly increasing order and
+    returns its sort key.
+
+    Raises _OrderViolation for a missing / non-GUID key, an out of order key,
+    or a repeated key.
+    """
+    if not isinstance(key_value, str) or not GUID_PATTERN.match(key_value):
+        raise _OrderViolation("a record key is missing or is not a GUID")
+    sort_key = sql_guid_sort_key(key_value)
+    if previous is not None and sort_key <= previous:
+        raise _OrderViolation("records are not returned in strictly increasing key order")
+    return sort_key
+
+
 class _CheckpointRun:
     """Per-load bookkeeping for a checkpointed FULL_TABLE sync.
 
@@ -819,30 +834,16 @@ class _CheckpointRun:
     stream's resume fields changed.
     """
 
-    def __init__(self, snapshot: Dict, resume_after: Optional[str], had_saved: bool) -> None:
+    def __init__(self, snapshot: Dict, resume_after: Optional[str], needs_clear: bool) -> None:
         self.snapshot = snapshot
         self.resume_after = resume_after
-        # Any resume fields were present in state when the stream started
-        # (even invalid ones), so they must be cleared when the load ends.
-        self.had_saved = had_saved
+        # A STATE without the resume fields must still be emitted: some were
+        # present when the stream started (even invalid ones) or have been
+        # written since.
+        self.needs_clear = needs_clear
         self.enabled = True
-        self.written = False
         self.last_key = resume_after
         self.last_sort_key = sql_guid_sort_key(resume_after) if resume_after else None
-
-    def observe(self, key_value: Any) -> None:
-        """Verifies a record key continues the strictly increasing order.
-
-        Raises _OrderViolation for a missing / non-GUID key, an out of order
-        key, or a repeated key.
-        """
-        if not isinstance(key_value, str) or not GUID_PATTERN.match(key_value):
-            raise _OrderViolation("a record key is missing or is not a GUID")
-        sort_key = sql_guid_sort_key(key_value)
-        if self.last_sort_key is not None and sort_key <= self.last_sort_key:
-            raise _OrderViolation("records are not returned in strictly increasing key order")
-        self.last_sort_key = sort_key
-        self.last_key = key_value
 
 
 class FullTableStream(BaseStream):
@@ -1002,19 +1003,18 @@ class FullTableStream(BaseStream):
         bookmark[RESUME_AFTER_KEY] = run.last_key
         bookmark[RESUME_ORDER_KEY] = self._checkpoint_order()
         write_state(emitted)
-        run.written = True
+        run.needs_clear = True
 
     def _finish_checkpoint(self, state: Dict, run: _CheckpointRun) -> None:
         """Clears the checkpoint from live state and, if one was saved or
         written, emits STATE without it. Used both when a load completes and
         to withdraw a checkpoint that can no longer be trusted."""
         self._remove_resume_fields(state)
-        if run.written or run.had_saved:
+        if run.needs_clear:
             emitted = copy.deepcopy(run.snapshot)
             self._remove_resume_fields(emitted)
             write_state(emitted)
-            run.written = False
-            run.had_saved = False
+            run.needs_clear = False
 
     # ------------------------------------------------------------------
     # Request building
@@ -1049,7 +1049,7 @@ class FullTableStream(BaseStream):
         run = _CheckpointRun(
             snapshot=copy.deepcopy(state),
             resume_after=self._load_resume_position(state),
-            had_saved=self._has_resume_fields(state),
+            needs_clear=self._has_resume_fields(state),
         )
         ordered = True
 
@@ -1113,7 +1113,9 @@ class FullTableStream(BaseStream):
         stops for this run and any checkpoint is withdrawn; a resumed read
         (which skipped earlier rows) is restarted as a plain full load."""
         try:
-            run.observe(record.get(self.key_properties[0]))
+            run.last_sort_key = check_key_order(
+                record.get(self.key_properties[0]), run.last_sort_key)
+            run.last_key = record[self.key_properties[0]]
         except _OrderViolation as exc:
             LOGGER.warning(
                 "Stream: %s stopping checkpoints for this run: %s. Withdrawing any saved "
@@ -1125,7 +1127,6 @@ class FullTableStream(BaseStream):
                     "Stream: %s restarting as a full load because the resumed read "
                     "can't be trusted.", self.tap_stream_id)
                 raise _RestartAsPlainLoad() from exc
-
 
 class ParentBaseStream(IncrementalStream):
     """Base Class for Parent Stream."""
