@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.5.0
+  * `FULL_TABLE` streams now resume an interrupted load: Eligible streams checkpoint `resume_after` / `resume_order` in state after each page. The state is cleared on completion.[#15](https://github.com/singer-io/tap-ms-dynamics-365-crm/pull/15)
+
 ## 1.4.0
   * Sync now lowers the page size for wide entities so a page holds at most `max_fields_per_page` (default 500,000) rows × schema properties. [#17](https://github.com/singer-io/tap-ms-dynamics-365-crm/pull/17)
 
